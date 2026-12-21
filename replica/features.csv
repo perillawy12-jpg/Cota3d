@@ -1,0 +1,71 @@
+feature,area,priority,original,clone,notes
+Importar puntos CSV/TXT (PNEZD PENZD NEZ ENZ) con separador coma espacio punto y coma,topografia,must,yes,yes,
+Crear y editar puntos COGO (numero norte este cota descripcion),topografia,must,yes,yes,
+Grupos de puntos por rango y descripcion,topografia,must,yes,yes,
+Exportar puntos a CSV,topografia,must,yes,yes,
+Superficie TIN desde puntos (Delaunay),superficies,must,yes,yes,
+Lineas de quiebre (breaklines) en la superficie,superficies,must,yes,yes,trazadas (cota de la superficie) o desde polilíneas 3D/líneas del DXF con su propia cota
+Contorno exterior (boundary) de la superficie,superficies,should,yes,yes,
+Curvas de nivel menores y mayores con intervalo configurable,superficies,must,yes,yes,
+Etiquetas de cota de curvas de nivel,superficies,should,yes,yes,
+Cota de superficie en un punto (spot elevation),superficies,must,yes,yes,
+Pendiente en un punto,superficies,should,yes,yes,
+Estadisticas de superficie (min max area 2D/3D),superficies,must,yes,yes,
+Analisis de elevaciones por rangos de color,superficies,should,yes,yes,
+Analisis de pendientes por rangos de color,superficies,should,yes,yes,
+Volumen superficie contra superficie (corte relleno neto),superficies,must,yes,yes,
+Volumen superficie contra cota fija,superficies,should,yes,yes,
+Alineamiento horizontal por PI con curvas circulares,vias,must,yes,yes,
+Abscisado (estaciones) y etiquetas cada N m,vias,must,yes,yes,
+Punto en abscisa y desplazamiento / abscisa de un punto,vias,must,yes,yes,
+Velocidad de diseno y chequeo de radio minimo,vias,should,yes,yes,
+Alineamiento desde polilinea,vias,should,yes,yes,
+Curvas espirales (clotoide),vias,could,yes,no,pendiente para la versión 2
+Regresion horizontal desde datos de levantamiento (2027),vias,could,yes,no,pendiente para la versión 2
+Perfil de terreno desde superficie,vias,must,yes,yes,
+Rasante por PVI con curvas verticales parabolicas,vias,must,yes,yes,
+Valores K y chequeo de distancia de visibilidad,vias,should,yes,yes,
+Vista de perfil con grilla cotas y abscisas,vias,must,yes,yes,
+Ensamblaje con subensamblajes (carril berma bordillo cuneta talud),vias,must,yes,yes,
+Corredor (modelo 3D) con frecuencia de abscisado,vias,must,yes,yes,
+Taludes de corte y relleno hasta el terreno (daylight),vias,must,yes,yes,
+Superficie de corredor (rasante terminada),vias,must,yes,yes,
+Peraltes,vias,could,yes,no,pendiente para la versión 2
+Lineas de muestreo y vistas de seccion transversal,vias,must,yes,yes,
+Areas de corte y relleno por seccion,vias,must,yes,yes,
+Volumenes por area media entre secciones y diagrama de masas,vias,must,yes,yes,
+Red de alcantarillado: pozos y tubos sobre la superficie,redes,must,yes,yes,
+Cotas batea (invert) pendiente cobertura automatica,redes,must,yes,yes,
+Reglas de diseno (pendiente minima cobertura minima caida en pozo),redes,must,yes,yes,
+Capacidad hidraulica Manning (Q a tubo lleno velocidad relacion y/D),redes,must,yes,yes,
+Metodo racional y tiempo de concentracion (Kirpich FAA),redes,should,yes,yes,
+Perfil de la red con tubos y pozos,redes,must,yes,yes,
+Red a presion con accesorios y chequeo de cobertura,redes,should,yes,yes,
+Perdidas Hazen-Williams en red a presion,redes,could,yes,yes,
+Chequeo de interferencias entre redes,redes,could,yes,partial,gravedad contra presión; no gravedad contra gravedad
+Informe de tuberias y pozos (CSV),redes,must,yes,yes,
+Lienzo CAD 2D con zoom pan y extension,cad,must,yes,yes,
+Linea polilinea circulo arco punto texto,cad,must,yes,yes,
+Cotas (alineada lineal),cad,should,yes,partial,solo cota alineada; falta cota lineal horizontal/vertical
+Capas (color encendido apagado actual),cad,must,yes,yes,
+Seleccion mover copiar borrar,cad,must,yes,yes,"mover, copiar, rotar, escalar, simetría, borrar; ventana y captura"
+Deshacer y rehacer,cad,must,yes,yes,
+Referencias a objetos (snap a extremos y nodos) y ortogonal,cad,should,yes,partial,"extremos, puntos medios, centros, nodos y PI; sin intersección ni perpendicular"
+Linea de comandos con comandos tipo AutoCAD,cad,must,yes,yes,
+Paleta de propiedades,cad,must,yes,yes,
+Prospector (arbol de objetos civiles),cad,must,yes,yes,
+Abrir y guardar DXF,cad,must,yes,yes,DXF en lugar de DWG
+Abrir y guardar proyecto propio,cad,must,yes,yes,
+Importar y exportar LandXML (puntos superficie alineamiento perfil red),intercambio,must,yes,yes,
+Presentacion (layout) con cajetin y escala,planos,must,yes,yes,ventana principal + ventanas adicionales a otra escala
+Exportar plano a PDF vectorial,planos,must,yes,yes,
+Planos de planta-perfil automaticos,planos,could,yes,no,pendiente para la versión 2
+Visor 3D (Model Viewer) orbitable,visualizacion,should,yes,yes,
+Informes de alineamiento perfil volumenes,informes,should,yes,partial,"informes CSV de curvas, abscisas, PVI, volúmenes, redes y cantidades"
+Estilos de objeto configurables,estilos,should,yes,partial,estilos de superficie y capas/colores; no hay biblioteca de estilos con nombre
+Leer y guardar DWG nativo,cad,could,yes,skip,formato cerrado de Autodesk; requiere SDK pagado de ODA
+Analisis de drenaje InfoDrainage,redes,could,yes,skip,motor propietario de Autodesk en la nube
+Autodesk Assistant (IA),productividad,could,yes,skip,servicio de Autodesk
+Forma Data Management y data shortcuts en la nube,colaboracion,could,yes,skip,servicio en la nube de Autodesk
+Dynamo,automatizacion,could,yes,skip,ecosistema propio de Autodesk
+Puentes rieles nubes de puntos Survey Database,otros,could,yes,skip,fuera del alcance v1

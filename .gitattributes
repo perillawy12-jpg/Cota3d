@@ -1,0 +1,7 @@
+*.pdf binary
+*.exe binary
+*.cota binary
+*.dxf binary
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf

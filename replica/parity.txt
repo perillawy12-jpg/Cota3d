@@ -1,0 +1,34 @@
+Parity: 94.8 / 100
+
+features 94.8  (64 counted, must-haves 42 of 42 done)
+
+By area, weakest first
+- informes                      50.0  (1 features)
+- estilos                       50.0  (1 features)
+- planos                        85.7  (3 features)
+- vias                          93.8  (19 features)
+- cad                           94.1  (12 features)
+- redes                         97.9  (10 features)
+- topografia                   100.0  (4 features)
+- superficies                  100.0  (12 features)
+- intercambio                  100.0  (1 features)
+- visualizacion                100.0  (1 features)
+
+Missing, in build order
+- [should] cad: Cotas (alineada lineal), partial  (solo cota alineada; falta cota lineal horizontal/vertical)
+- [should] cad: Referencias a objetos (snap a extremos y nodos) y ortogonal, partial  (extremos, puntos medios, centros, nodos y PI; sin intersección ni perpendicular)
+- [should] estilos: Estilos de objeto configurables, partial  (estilos de superficie y capas/colores; no hay biblioteca de estilos con nombre)
+- [should] informes: Informes de alineamiento perfil volumenes, partial  (informes CSV de curvas, abscisas, PVI, volúmenes, redes y cantidades)
+- [could] planos: Planos de planta-perfil automaticos, no  (pendiente para la versión 2)
+- [could] vias: Curvas espirales (clotoide), no  (pendiente para la versión 2)
+- [could] vias: Peraltes, no  (pendiente para la versión 2)
+- [could] vias: Regresion horizontal desde datos de levantamiento (2027), no  (pendiente para la versión 2)
+- [could] redes: Chequeo de interferencias entre redes, partial  (gravedad contra presión; no gravedad contra gravedad)
+
+Left out on purpose (not scored)
+- Leer y guardar DWG nativo: formato cerrado de Autodesk; requiere SDK pagado de ODA
+- Analisis de drenaje InfoDrainage: motor propietario de Autodesk en la nube
+- Autodesk Assistant (IA): servicio de Autodesk
+- Forma Data Management y data shortcuts en la nube: servicio en la nube de Autodesk
+- Dynamo: ecosistema propio de Autodesk
+- Puentes rieles nubes de puntos Survey Database: fuera del alcance v1

@@ -1,0 +1,489 @@
+//! Línea de comandos al estilo AutoCAD (español e inglés) y proyecto de ejemplo.
+use crate::app::{App, Tool};
+use cota_core::cad::{Geometry, ObjRef};
+use cota_core::geom::P2;
+use cota_core::Project;
+
+pub const HELP: &str = "COMANDOS (español / inglés)
+
+Dibujo
+  LINEA / LINE (L)          Líneas por puntos
+  PLINEA / PLINE (PL)       Polilínea (Enter termina, C cierra)
+  CIRCULO / CIRCLE (C)      Centro y radio
+  ARCO / ARC (A)            Arco por 3 puntos
+  PUNTO / POINT (PO)        Punto CAD (toma la cota de la superficie)
+  TEXTO / TEXT (T)          Texto: TEXTO <altura> <contenido>
+  COTA / DIM (DI)           Cota alineada
+  MOVER / MOVE (M)          Mover la selección
+  COPIAR / COPY (CO)        Copiar la selección
+  ROTAR / ROTATE (RO)       Rotar la selección
+  ESCALA / SCALE (SC)       Escalar la selección (factor)
+  SIMETRIA / MIRROR (MI)    Copia reflejada respecto a un eje
+  BORRAR / ERASE (B, E)     Borrar la selección
+  DIST (DI)                 Medir distancia
+  AREA (AA)                 Medir área
+  CAPA / LAYER (LA)         Administrador de capas
+  DESHACER / U, REHACER / REDO
+  ZOOM E / ZE               Zoom a la extensión;  ZOOM V / ZW  zoom ventana
+
+Topografía y superficies
+  IMPORTARPUNTOS / IMPORTPOINTS     Importar CSV/TXT (PNEZD, PENZD, NEZ…)
+  PUNTOCOGO / COGO                  Crear puntos COGO con clic
+  EDITORPUNTOS                      Tabla de puntos
+  SUPERFICIE / SURFACE              Crear superficie TIN
+  PROPSUP                           Estilo, análisis, estadísticas y volúmenes
+  QUIEBRE / BREAKLINE               Línea de quiebre en la superficie
+  CONTORNO / BOUNDARY               Contorno exterior
+  COTAPUNTO / SPOT                  Cota y pendiente en un punto
+
+Vías
+  ALINEAMIENTO / ALIGNMENT (AL)     Alineamiento por PI (radio por defecto: ALINEAMIENTO <radio>)
+  ALINPOL                           Alineamiento desde polilínea seleccionada
+  EDITARALIN                        Tabla de PI, radios, velocidad, chequeos e informes
+  PERFIL / PROFILE                  Perfiles de terreno, rasante y vista de perfil
+  ENSAMBLAJE / ASSEMBLY             Sección típica
+  CORREDOR / CORRIDOR               Corredor y superficie de rasante
+  SECCIONES / SECTIONS              Líneas de muestreo, secciones, volúmenes y masas
+  ABSDESP / STATIONOFFSET           Abscisa y desplazamiento de un punto
+
+Redes
+  RED / PIPENETWORK                 Red por gravedad (sanitario/pluvial)
+  PRESION / PRESSURENETWORK         Red a presión
+  INTERFERENCIAS                    Cruces entre redes
+  HIDROLOGIA                        Racional, Kirpich, FAA
+
+Planos y archivos
+  PLANO / LAYOUT                    Presentaciones y PDF
+  EXPORTARDXF, EXPORTARLANDXML, EXPORTARPDF
+  GUARDAR / SAVE, ABRIR / OPEN, NUEVO / NEW
+  CANTIDADES                        Informe de cantidades
+  VISOR3D / 3D                      Visor 3D
+  EJEMPLO                           Cargar el proyecto de ejemplo
+
+Durante un comando puede escribir coordenadas absolutas (x,y), relativas (@dx,dy)
+o polares (@dist<ángulo). Enter o clic derecho termina; Esc cancela.
+F3 activa/desactiva referencias a objetos; F8 el modo ortogonal.
+Rueda: zoom en el cursor. Botón central o derecho arrastrando: encuadre.";
+
+fn parse_coord(s: &str, last: Option<P2>) -> Option<P2> {
+    let s = s.trim();
+    let (rel, body) = if let Some(b) = s.strip_prefix('@') { (true, b) } else { (false, s) };
+    let base = if rel { last.unwrap_or_default() } else { P2::new(0.0, 0.0) };
+    if let Some((d, a)) = body.split_once('<') {
+        let d: f64 = d.trim().replace(',', ".").parse().ok()?;
+        let a: f64 = a.trim().replace(',', ".").parse().ok()?;
+        let r = a.to_radians();
+        return Some(base.add(P2::new(d * r.cos(), d * r.sin())));
+    }
+    let parts: Vec<&str> = body.split(|c| c == ',' || c == ';' || c == ' ').filter(|x| !x.is_empty()).collect();
+    if parts.len() >= 2 {
+        let x: f64 = parts[0].parse().ok()?;
+        let y: f64 = parts[1].parse().ok()?;
+        return Some(base.add(P2::new(x, y)));
+    }
+    None
+}
+
+fn last_tool_point(t: &Tool) -> Option<P2> {
+    match t {
+        Tool::Line(p) | Tool::Polyline(p) | Tool::Alignment(p) | Tool::Distance(p) | Tool::Area(p) | Tool::Dim(p) | Tool::Circle(p) | Tool::Arc(p) => p.last().copied(),
+        Tool::Breakline { pts, .. } | Tool::Boundary { pts, .. } => pts.last().copied(),
+        Tool::Move { base } | Tool::Copy { base } | Tool::Rotate { base } | Tool::Scale { base } => *base,
+        Tool::Mirror(p) => p.last().copied(),
+        _ => None,
+    }
+}
+
+pub fn run(app: &mut App, input: &str) {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return;
+    }
+    // entrada durante una herramienta
+    if app.tool != Tool::Select {
+        let up = raw.to_uppercase();
+        if up == "C" {
+            if let Tool::Polyline(pts) = &app.tool {
+                if pts.len() >= 3 {
+                    let pts = pts.clone();
+                    app.checkpoint();
+                    app.doc.add_entity(Geometry::Polyline { pts, closed: true, elevation: 0.0 });
+                    app.changed();
+                    app.tool = Tool::Select;
+                    app.info("Polilínea cerrada");
+                    return;
+                }
+            }
+            if let Tool::Line(pts) = &app.tool {
+                if pts.len() >= 3 {
+                    let (a, b) = (pts[pts.len() - 1], pts[0]);
+                    app.checkpoint();
+                    app.doc.add_entity(Geometry::Line { a: a.with_z(0.0), b: b.with_z(0.0) });
+                    app.changed();
+                    app.tool = Tool::Select;
+                    return;
+                }
+            }
+        }
+        let num = raw.replace(',', ".").parse::<f64>().ok();
+        match (&app.tool, num) {
+            (Tool::Circle(p), Some(r)) if p.len() == 1 => {
+                let c = p[0];
+                app.checkpoint();
+                app.doc.add_entity(Geometry::Circle { c, r });
+                app.changed();
+                app.tool = Tool::Select;
+                return;
+            }
+            (Tool::Scale { base: Some(b) }, Some(f)) => {
+                let b = *b;
+                app.scale_selection(b, f);
+                app.tool = Tool::Select;
+                return;
+            }
+            (Tool::Rotate { base: Some(b) }, Some(a)) => {
+                let b = *b;
+                app.rotate_selection(b, a.to_radians());
+                app.tool = Tool::Select;
+                return;
+            }
+            _ => {}
+        }
+        if let Some(p) = parse_coord(raw, last_tool_point(&app.tool)) {
+            app.log.push((crate::theme::MUTED, format!("> {}", raw)));
+            app.tool_point(p);
+            return;
+        }
+        // si no es coordenada, cancela la herramienta y ejecuta como comando
+        app.finish_tool(false);
+    }
+    app.log.push((crate::theme::MUTED, format!("Comando: {}", raw)));
+    let mut it = raw.split_whitespace();
+    let cmd = it.next().unwrap_or("").to_uppercase();
+    let args: Vec<String> = it.map(|s| s.to_string()).collect();
+    app.last_command = cmd.clone();
+    let arg_f = |i: usize| args.get(i).and_then(|s| s.replace(',', ".").parse::<f64>().ok());
+    match cmd.as_str() {
+        "LINEA" | "LINE" | "L" => app.set_tool(Tool::Line(vec![])),
+        "PLINEA" | "PLINE" | "PL" => app.set_tool(Tool::Polyline(vec![])),
+        "CIRCULO" | "CIRCLE" | "C" => app.set_tool(Tool::Circle(vec![])),
+        "ARCO" | "ARC" | "A" => app.set_tool(Tool::Arc(vec![])),
+        "PUNTO" | "POINT" | "PO" => app.set_tool(Tool::CadPoint),
+        "TEXTO" | "TEXT" | "T" | "DTEXT" => {
+            if let Some(h) = arg_f(0) {
+                app.text_height = h;
+                if args.len() > 1 {
+                    app.text_value = args[1..].join(" ");
+                }
+            }
+            app.info(format!("Texto «{}», altura {:.2} m (cambie con TEXTO <altura> <contenido>)", app.text_value, app.text_height));
+            app.set_tool(Tool::Text);
+        }
+        "COTA" | "DIM" | "DIMALIGNED" => app.set_tool(Tool::Dim(vec![])),
+        "MOVER" | "MOVE" | "M" => sel_tool(app, Tool::Move { base: None }),
+        "COPIAR" | "COPY" | "CO" | "CP" => sel_tool(app, Tool::Copy { base: None }),
+        "ROTAR" | "ROTATE" | "RO" => sel_tool(app, Tool::Rotate { base: None }),
+        "ESCALA" | "SCALE" | "SC" => sel_tool(app, Tool::Scale { base: None }),
+        "SIMETRIA" | "MIRROR" | "MI" => sel_tool(app, Tool::Mirror(vec![])),
+        "BORRAR" | "ERASE" | "B" | "E" | "DEL" => app.delete_selection(),
+        "DIST" | "DI" | "DISTANCIA" => app.set_tool(Tool::Distance(vec![])),
+        "AREA" | "AA" => app.set_tool(Tool::Area(vec![])),
+        "CAPA" | "LAYER" | "LA" | "CAPAS" => app.dialogs.layers = true,
+        "DESHACER" | "U" | "UNDO" => app.do_undo(),
+        "REHACER" | "REDO" => app.do_redo(),
+        "ZOOM" | "Z" => match args.first().map(|s| s.to_uppercase()).as_deref() {
+            Some("E") | Some("EXTENSION") | Some("EXTENTS") => app.zoom_extents(),
+            Some("V") | Some("W") => app.set_tool(Tool::ZoomWindow(None)),
+            _ => app.info("ZOOM E = extensión, ZOOM V = ventana"),
+        },
+        "ZE" => app.zoom_extents(),
+        "ZW" | "ZV" => app.set_tool(Tool::ZoomWindow(None)),
+        "IMPORTARPUNTOS" | "IMPORTPOINTS" | "IP" => app.dialogs.import_points.pick(),
+        "PUNTOCOGO" | "COGO" | "CREATEPOINTS" => app.set_tool(Tool::CogoPoint),
+        "EDITORPUNTOS" | "POINTEDITOR" => app.dialogs.points_table = true,
+        "GRUPOS" | "POINTGROUPS" => app.dialogs.point_groups = true,
+        "SUPERFICIE" | "SURFACE" | "SUP" => app.dialogs.create_surface.open = true,
+        "PROPSUP" | "SURFACEPROPERTIES" => app.dialogs.surface_props.open = true,
+        "QUIEBRE" | "BREAKLINE" => match app.doc.surfaces.first().map(|s| s.id) {
+            Some(s) => app.set_tool(Tool::Breakline { surface: app.dialogs.surface_props.surface.unwrap_or(s), pts: vec![] }),
+            None => app.warn("Primero cree una superficie"),
+        },
+        "CONTORNO" | "BOUNDARY" => match app.doc.surfaces.first().map(|s| s.id) {
+            Some(s) => app.set_tool(Tool::Boundary { surface: app.dialogs.surface_props.surface.unwrap_or(s), pts: vec![] }),
+            None => app.warn("Primero cree una superficie"),
+        },
+        "COTAPUNTO" | "SPOT" | "ID" => app.set_tool(Tool::SpotElevation),
+        "ALINEAMIENTO" | "ALIGNMENT" | "AL" => {
+            if let Some(r) = arg_f(0) {
+                app.alignment_radius = r;
+            }
+            app.info(format!("Radio por defecto de las curvas: {:.1} m", app.alignment_radius));
+            app.set_tool(Tool::Alignment(vec![]));
+        }
+        "ALINPOL" | "ALIGNMENTFROMPOLYLINE" => {
+            let pl = app.selection.iter().find_map(|o| match o {
+                ObjRef::Entity(id) => app.doc.entities.iter().find(|e| e.id == *id).and_then(|e| match &e.geom {
+                    Geometry::Polyline { pts, .. } => Some(pts.clone()),
+                    Geometry::Polyline3d { pts, .. } => Some(pts.iter().map(|p| p.xy()).collect()),
+                    Geometry::Line { a, b } => Some(vec![a.xy(), b.xy()]),
+                    _ => None,
+                }),
+                _ => None,
+            });
+            match pl {
+                Some(pts) if pts.len() >= 2 => {
+                    app.checkpoint();
+                    let n = app.doc.alignments.len() + 1;
+                    let r = app.alignment_radius;
+                    let id = app.doc.create_alignment(&format!("Eje {}", n), &pts, r);
+                    app.dialogs.alignment.alignment = Some(id);
+                    app.changed();
+                    app.info(format!("Alineamiento creado desde la polilínea ({} PI, R = {:.0} m)", pts.len(), r));
+                }
+                _ => app.warn("Seleccione primero una polilínea o línea"),
+            }
+        }
+        "EDITARALIN" | "EDITALIGNMENT" => app.dialogs.alignment.open = true,
+        "PERFIL" | "PROFILE" => app.dialogs.profile.open = true,
+        "ENSAMBLAJE" | "ASSEMBLY" => app.dialogs.assembly.open = true,
+        "CORREDOR" | "CORRIDOR" => app.dialogs.corridor.open = true,
+        "SECCIONES" | "SECTIONS" | "SAMPLELINES" => app.dialogs.sections.open = true,
+        "ABSDESP" | "STATIONOFFSET" => match app.doc.alignments.first().map(|a| a.id) {
+            Some(a) => app.set_tool(Tool::StationOffset(app.dialogs.alignment.alignment.unwrap_or(a))),
+            None => app.warn("No hay alineamientos"),
+        },
+        "RED" | "PIPENETWORK" => app.dialogs.network.open = true,
+        "PRESION" | "PRESSURENETWORK" => app.dialogs.pressure.open = true,
+        "INTERFERENCIAS" | "INTERFERENCE" => {
+            let mut out = vec![];
+            for g in &app.doc.pipe_networks {
+                for p in &app.doc.pressure_networks {
+                    out.extend(cota_core::pipes::interferences(g, p, 0.3));
+                }
+            }
+            if out.is_empty() {
+                app.info("Sin interferencias (distancia libre ≥ 0.30 m)");
+            } else {
+                for o in out {
+                    app.warn(o);
+                }
+            }
+        }
+        "HIDROLOGIA" | "HYDROLOGY" => app.dialogs.hydrology = true,
+        "PLANO" | "LAYOUT" | "PDF" | "EXPORTARPDF" => app.dialogs.layout.open = true,
+        "EXPORTARDXF" | "DXFOUT" => {
+            let b = app.doc.export_dxf(true);
+            let n = format!("{}.dxf", app.doc.name);
+            app.save_bytes(&n, ("DXF", "dxf"), &b);
+        }
+        "EXPORTARLANDXML" | "LANDXMLOUT" | "LANDXML" => {
+            let x = app.doc.export_landxml();
+            let n = format!("{}.xml", app.doc.name);
+            app.save_bytes(&n, ("LandXML", "xml"), x.as_bytes());
+        }
+        "GUARDAR" | "SAVE" | "QSAVE" => app.save(false),
+        "GUARDARCOMO" | "SAVEAS" => app.save(true),
+        "ABRIR" | "OPEN" => app.open_dialog(),
+        "NUEVO" | "NEW" => app.new_project(),
+        "CANTIDADES" | "QUANTITIES" => {
+            let r = app.doc.quantities_report();
+            app.dialogs.report = Some(("Informe de cantidades".into(), r));
+        }
+        "VISOR3D" | "3D" | "ORBIT" => app.view3d.open = true,
+        "EJEMPLO" | "SAMPLE" => app.load_sample(),
+        "RECALCULAR" | "REBUILD" | "REGEN" => {
+            app.checkpoint();
+            for m in app.doc.rebuild_all() {
+                app.warn(m);
+            }
+            app.changed();
+            app.info("Modelo recalculado");
+        }
+        "AYUDA" | "HELP" | "?" => app.dialogs.report = Some(("Comandos de Cota 3D".into(), HELP.into())),
+        _ => app.error(format!("Comando desconocido: {}. Escriba AYUDA.", cmd)),
+    }
+}
+
+fn sel_tool(app: &mut App, t: Tool) {
+    if app.selection.is_empty() {
+        app.warn("Seleccione primero los objetos (clic o ventana) y repita el comando");
+    } else {
+        app.set_tool(t);
+    }
+}
+
+pub fn sample_project() -> Project {
+    cota_core::sample::sample_project()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sample_builds_and_exports() {
+        let p = sample_project();
+        assert!(!p.surfaces[0].tin.is_empty());
+        assert!(!p.corridors[0].sections.is_empty());
+        assert!(p.pipe_networks[0].pipes.len() > 3);
+        let pdf = p.export_pdf(&p.layouts.iter().map(|l| l.id).collect::<Vec<_>>());
+        assert!(pdf.len() > 20_000);
+        assert!(parse_coord("@10<90", Some(P2::new(1.0, 1.0))).unwrap().dist(P2::new(1.0, 11.0)) < 1e-9);
+        assert_eq!(parse_coord("3,4", None), Some(P2::new(3.0, 4.0)));
+    }
+}
+
+
+#[cfg(test)]
+mod flow_tests {
+    //! Flujos de usuario (F01–F05 del recon) ejecutados sobre la lógica de la app sin ventana.
+    use super::run;
+    use crate::app::{App, Tool};
+    use cota_core::cad::{Geometry, ObjRef};
+    use cota_core::geom::P2;
+
+    #[test]
+    fn f_cad_line_polyline_circle_undo_redo() {
+        let mut a = App::new();
+        run(&mut a, "LINEA");
+        run(&mut a, "0,0");
+        run(&mut a, "@10,0");
+        run(&mut a, "@0,10");
+        a.finish_tool(true);
+        assert_eq!(a.doc.entities.len(), 2);
+        run(&mut a, "PL");
+        for c in ["0,0", "5,0", "5,5"] {
+            run(&mut a, c);
+        }
+        run(&mut a, "C");
+        assert!(matches!(a.doc.entities.last().unwrap().geom, Geometry::Polyline { closed: true, .. }));
+        run(&mut a, "CIRCULO");
+        run(&mut a, "20,20");
+        run(&mut a, "3.5");
+        assert!(matches!(a.doc.entities.last().unwrap().geom, Geometry::Circle { r, .. } if (r - 3.5).abs() < 1e-9));
+        let n = a.doc.entities.len();
+        a.do_undo();
+        assert_eq!(a.doc.entities.len(), n - 1);
+        a.do_redo();
+        assert_eq!(a.doc.entities.len(), n);
+        // mover y borrar
+        let id = a.doc.entities[0].id;
+        a.selection = vec![ObjRef::Entity(id)];
+        run(&mut a, "MOVER");
+        a.tool_point(P2::new(0.0, 0.0));
+        a.tool_point(P2::new(100.0, 0.0));
+        match &a.doc.entities[0].geom {
+            Geometry::Line { a: p, .. } => assert!((p.x - 100.0).abs() < 1e-9),
+            g => panic!("{:?}", g),
+        }
+        a.selection = vec![ObjRef::Entity(id)];
+        run(&mut a, "BORRAR");
+        assert_eq!(a.doc.entities.len(), n - 1);
+    }
+
+    #[test]
+    fn f_alignment_profile_corridor_from_commands() {
+        let mut a = App::new();
+        a.doc = cota_core::sample::sample_project();
+        let n0 = a.doc.alignments.len();
+        run(&mut a, "ALINEAMIENTO 50");
+        let (e, n) = (4_880_000.0, 2_070_000.0);
+        for (x, y) in [(30.0, 300.0), (150.0, 330.0), (300.0, 250.0)] {
+            a.tool_point(P2::new(e + x, n + y));
+        }
+        a.finish_tool(true);
+        assert_eq!(a.doc.alignments.len(), n0 + 1);
+        let aid = a.doc.alignments.last().unwrap().id;
+        assert!((a.doc.alignments.last().unwrap().pis[1].radius - 50.0).abs() < 1e-9);
+        let sid = a.doc.surfaces[0].id;
+        let g = a.doc.create_surface_profile(aid, sid).unwrap();
+        let l = a.doc.auto_layout_profile(aid, g, 60.0, 30.0).unwrap();
+        let asm = a.doc.assemblies[1].id;
+        let c = a.doc.create_corridor("Prueba", aid, l, asm, Some(sid), 10.0).unwrap();
+        assert!(a.doc.corridors.iter().find(|x| x.id == c).unwrap().sections.len() > 10);
+        // vista de perfil por herramienta
+        a.set_tool(Tool::PlaceProfileView(aid));
+        a.tool_point(P2::new(e + 1000.0, n));
+        assert!(a.doc.profile_views.iter().any(|v| v.alignment_id == aid));
+    }
+
+    #[test]
+    fn f_gravity_network_tool_and_rules() {
+        let mut a = App::new();
+        a.doc = cota_core::sample::sample_project();
+        let nid = a.new_gravity_network(cota_core::pipes::NetworkKind::Storm);
+        a.set_tool(Tool::Structure { net: nid, last: None });
+        let (e, n) = (4_880_000.0, 2_070_000.0);
+        for (x, y) in [(300.0, 350.0), (250.0, 300.0), (200.0, 260.0)] {
+            a.tool_point(P2::new(e + x, n + y));
+        }
+        a.finish_tool(true);
+        let net = a.doc.pipe_networks.iter().find(|x| x.id == nid).unwrap();
+        assert_eq!(net.structures.len(), 3);
+        assert_eq!(net.pipes.len(), 2);
+        assert!(net.structures.iter().all(|s| s.rim > 2590.0), "tapas tomadas de la superficie");
+        for r in net.analyze() {
+            assert!(r.cover_start >= net.rules.min_cover - 1e-6);
+        }
+    }
+
+    #[test]
+    fn f_points_cogo_and_spot_query() {
+        let mut a = App::new();
+        a.doc = cota_core::sample::sample_project();
+        let np = a.doc.points.len();
+        run(&mut a, "COGO");
+        a.tool_point(P2::new(4_880_100.0, 2_070_100.0));
+        assert_eq!(a.doc.points.len(), np + 1);
+        let p = a.doc.points.last().unwrap();
+        assert!(p.elevation > 2590.0);
+        run(&mut a, "COTAPUNTO");
+        let before = a.log.len();
+        a.tool_point(P2::new(4_880_100.0, 2_070_100.0));
+        assert!(a.log.len() > before && a.log.last().unwrap().1.contains("Pendiente"));
+    }
+
+    #[test]
+    fn f_save_and_reopen_project() {
+        let mut a = App::new();
+        a.doc = cota_core::sample::sample_project();
+        let path = std::env::temp_dir().join("cota_prueba.cota");
+        std::fs::write(&path, a.doc.to_json()).unwrap();
+        let mut b = App::new();
+        b.open_path(path.clone());
+        assert_eq!(b.doc.points.len(), a.doc.points.len());
+        assert_eq!(b.doc.corridors.len(), 1);
+        assert!(!b.dirty);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn f_scale_and_mirror() {
+        let mut a = App::new();
+        run(&mut a, "L");
+        run(&mut a, "0,0");
+        run(&mut a, "10,0");
+        a.finish_tool(true);
+        let id = a.doc.entities[0].id;
+        a.selection = vec![ObjRef::Entity(id)];
+        run(&mut a, "ESCALA");
+        run(&mut a, "0,0");
+        run(&mut a, "2");
+        assert!((a.doc.entities[0].length() - 20.0).abs() < 1e-9);
+        a.selection = vec![ObjRef::Entity(id)];
+        run(&mut a, "SIMETRIA");
+        run(&mut a, "0,5");
+        run(&mut a, "10,5");
+        assert_eq!(a.doc.entities.len(), 2);
+        match &a.doc.entities[1].geom {
+            Geometry::Line { a: p, b: q } => assert!((p.y - 10.0).abs() < 1e-9 && (q.y - 10.0).abs() < 1e-9),
+            g => panic!("{:?}", g),
+        }
+    }
+
+    #[test]
+    fn f_unknown_command_reports_error() {
+        let mut a = App::new();
+        run(&mut a, "XYZ");
+        assert!(a.log.last().unwrap().1.contains("desconocido"));
+    }
+}

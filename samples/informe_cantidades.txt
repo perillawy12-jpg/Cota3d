@@ -1,0 +1,9 @@
+INFORME DE CANTIDADES - Ejemplo Cota 3D
+
+Superficie TN - Terreno natural: 1023 puntos, 1968 triángulos, cota 2596.83–2628.19, área 2D 158445.75 m², área 3D 159156.69 m², pendiente media 8.7 %
+Superficie Rasante - Corredor vía principal: 506 puntos, 892 triángulos, cota 2599.03–2624.46, área 2D 5739.80 m², área 3D 6158.54 m², pendiente media 24.6 %
+Alineamiento Eje vía principal: longitud 467.31 m, 2 curvas
+Movimiento de tierras Secciones - Eje vía principal: corte 2330.47 m³, relleno 1290.16 m³ (factor relleno 1.25)
+Red Alcantarillado sanitario (Sanitario): 8 estructuras, 7 tubos, 418.73 m de tubería
+    Ø170 mm: 418.73 m
+Red a presión Acueducto: 7 nudos, 6 tubos, 445.45 m
