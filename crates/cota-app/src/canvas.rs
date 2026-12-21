@@ -48,6 +48,14 @@ fn draw_text(painter: &egui::Painter, xf: &Xf, p: P2, h: f64, rot: f64, s: &str,
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    egui::Panel::bottom("layout_tabs").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 2 })).show(ui, |ui| crate::paper::layout_tabs(app, ui));
+    if let Some(lid) = app.active_layout {
+        if app.doc.layouts.iter().any(|l| l.id == lid) {
+            crate::paper::show(app, ui, lid);
+            return;
+        }
+        app.active_layout = None;
+    }
     app.refresh_cache();
     let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
     let rect = resp.rect;
@@ -116,13 +124,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         painter.add(Shape::mesh(mesh));
     }
     let sel = &app.selection;
+    let hov = app.hovered;
     for pr in &app.prims {
         if !pr.bbox().intersects(&wr) {
             continue;
         }
         let selected = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
-        let col = if selected { theme::SELECT } else { theme::rgb(pr.color) };
-        let w = if selected { pr.width + 1.5 } else { pr.width };
+        let hovered = pr.owner.is_some() && pr.owner == hov && !selected;
+        let col = if selected {
+            theme::SELECT
+        } else if hovered {
+            theme::rgb(pr.color).gamma_multiply(1.0).lerp_to_gamma(Color32::WHITE, 0.35)
+        } else {
+            theme::rgb(pr.color)
+        };
+        let w = if selected { pr.width + 1.2 } else if hovered { pr.width + 1.6 } else { pr.width };
         match &pr.kind {
             PrimKind::Poly { pts, closed } => {
                 if pts.len() < 2 {
@@ -212,12 +228,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let s = xf.to_screen(sp);
         painter.add(Shape::closed_line(vec![s + egui::vec2(-6.0, -6.0), s + egui::vec2(6.0, -6.0), s + egui::vec2(6.0, 6.0), s + egui::vec2(-6.0, 6.0)], Stroke::new(1.5, theme::WARN)));
     }
-    // cruz del cursor
+    // pinzamientos (grips) azules de la selección
+    draw_grips(app, &painter, &xf);
+    // cursor en cruz con caja de selección, como en un programa CAD
     if let Some(h) = hover {
-        let c = Color32::from_white_alpha(70);
-        painter.line_segment([Pos2::new(rect.left(), h.y), Pos2::new(rect.right(), h.y)], Stroke::new(0.5, c));
-        painter.line_segment([Pos2::new(h.x, rect.top()), Pos2::new(h.x, rect.bottom())], Stroke::new(0.5, c));
+        let over_overlay = h.x > rect.right() - 130.0 && h.y < rect.top() + 250.0;
+        if !over_overlay {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            let c = Color32::from_white_alpha(150);
+            painter.line_segment([Pos2::new(rect.left(), h.y), Pos2::new(rect.right(), h.y)], Stroke::new(0.7, c));
+            painter.line_segment([Pos2::new(h.x, rect.top()), Pos2::new(h.x, rect.bottom())], Stroke::new(0.7, c));
+            if app.tool == Tool::Select {
+                let k = 5.0;
+                painter.add(Shape::closed_line(vec![h + egui::vec2(-k, -k), h + egui::vec2(k, -k), h + egui::vec2(k, k), h + egui::vec2(-k, k)], Stroke::new(1.0, Color32::WHITE)));
+            }
+        }
     }
+    // objeto bajo el cursor (resaltado previo)
+    app.hovered = match (app.tool == Tool::Select, app.mouse_world) {
+        (true, Some(m)) => cota_core::project::pick(&app.prims, m, 6.0 / xf.scale),
+        _ => None,
+    };
 
     // selección por ventana (arrastre con botón izquierdo en modo seleccionar)
     if app.tool == Tool::Select && resp.dragged_by(egui::PointerButton::Primary) {
@@ -226,6 +257,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let crossing = now.x < start.x;
             let col = if crossing { Color32::from_rgba_unmultiplied(80, 200, 120, 40) } else { Color32::from_rgba_unmultiplied(80, 140, 230, 40) };
             painter.rect_filled(r, 0.0, col);
+            let bc = if crossing { Color32::from_rgb(90, 210, 120) } else { Color32::from_rgb(90, 150, 240) };
+            if crossing {
+                let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                for w2 in pts.windows(2) {
+                    painter.add(Shape::dashed_line(&[w2[0], w2[1]], Stroke::new(1.0, bc), 6.0, 4.0));
+                }
+            } else {
+                painter.add(Shape::closed_line(vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], Stroke::new(1.0, bc)));
+            }
         }
     }
     if app.tool == Tool::Select && resp.drag_stopped_by(egui::PointerButton::Primary) {
@@ -307,21 +347,150 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // indicador de herramienta
     if app.tool != Tool::Select {
-        painter.text(rect.left_top() + egui::vec2(10.0, 10.0), egui::Align2::LEFT_TOP, format!("{} — {}", app.tool.name(), app.tool.prompt()), egui::FontId::proportional(13.0), theme::ACCENT);
+        let g = painter.layout_no_wrap(format!("{} — {}", app.tool.name(), app.tool.prompt()), egui::FontId::proportional(12.5), theme::TEXT);
+        let r = egui::Rect::from_min_size(rect.left_top() + egui::vec2(10.0, 10.0), g.size() + egui::vec2(16.0, 8.0));
+        painter.rect_filled(r, 4.0, Color32::from_black_alpha(150));
+        painter.galley(r.min + egui::vec2(8.0, 4.0), g, theme::TEXT);
     }
-    // barra de escala en pantalla
+    overlays(app, ui, &painter, rect, &xf);
+}
+
+/// Pinzamientos azules sobre los objetos seleccionados.
+fn draw_grips(app: &App, painter: &egui::Painter, xf: &Xf) {
+    let mut pts: Vec<P2> = Vec::new();
+    for o in &app.selection {
+        match o {
+            ObjRef::Entity(id) => {
+                if let Some(e) = app.doc.entities.iter().find(|e| e.id == *id) {
+                    pts.extend(e.snap_points().into_iter().take(60));
+                }
+            }
+            ObjRef::Alignment(id) => {
+                if let Some(a) = app.doc.alignment(*id) {
+                    pts.extend(a.pis.iter().map(|p| p.p));
+                }
+            }
+            ObjRef::Point(n) => {
+                if let Some(p) = app.doc.points.iter().find(|p| p.number == *n) {
+                    pts.push(p.xy());
+                }
+            }
+            ObjRef::Structure(nid, sid) => {
+                if let Some(s) = app.doc.pipe_networks.iter().find(|n| n.id == *nid).and_then(|n| n.structure(*sid)) {
+                    pts.push(s.p);
+                }
+            }
+            ObjRef::Pipe(nid, pid) => {
+                if let Some(n) = app.doc.pipe_networks.iter().find(|n| n.id == *nid) {
+                    if let Some(p) = n.pipes.iter().find(|p| p.id == *pid) {
+                        for sid in [p.from, p.to] {
+                            if let Some(s) = n.structure(sid) {
+                                pts.push(s.p);
+                            }
+                        }
+                    }
+                }
+            }
+            ObjRef::PNode(nid, sid) => {
+                if let Some(s) = app.doc.pressure_networks.iter().find(|n| n.id == *nid).and_then(|n| n.node(*sid)) {
+                    pts.push(s.p);
+                }
+            }
+            ObjRef::ProfileView(id) => {
+                if let Some(v) = app.doc.profile_views.iter().find(|v| v.id == *id) {
+                    pts.push(v.origin);
+                }
+            }
+            ObjRef::SectionView(id) => {
+                if let Some(v) = app.doc.section_views.iter().find(|v| v.id == *id) {
+                    pts.push(v.origin);
+                }
+            }
+            _ => {}
+        }
+        if pts.len() > 500 {
+            break;
+        }
+    }
+    for p in pts {
+        let s = xf.to_screen(p);
+        let r = egui::Rect::from_center_size(s, egui::vec2(8.0, 8.0));
+        painter.rect_filled(r, 0.0, theme::GRIP);
+        painter.add(Shape::closed_line(vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], Stroke::new(1.0, Color32::from_rgb(200, 225, 255))));
+    }
+}
+
+/// Icono del SCP, brújula con cubo de vista, barra de navegación y escala gráfica.
+fn overlays(app: &mut App, ui: &mut egui::Ui, painter: &egui::Painter, rect: egui::Rect, xf: &Xf) {
+    // icono del sistema de coordenadas (SCP)
+    let o = rect.left_bottom() + egui::vec2(28.0, -30.0);
+    let red = Color32::from_rgb(230, 70, 60);
+    let green = Color32::from_rgb(90, 200, 80);
+    painter.line_segment([o, o + egui::vec2(46.0, 0.0)], Stroke::new(2.0, red));
+    painter.add(Shape::convex_polygon(vec![o + egui::vec2(54.0, 0.0), o + egui::vec2(44.0, -4.0), o + egui::vec2(44.0, 4.0)], red, Stroke::NONE));
+    painter.line_segment([o, o + egui::vec2(0.0, -46.0)], Stroke::new(2.0, green));
+    painter.add(Shape::convex_polygon(vec![o + egui::vec2(0.0, -54.0), o + egui::vec2(-4.0, -44.0), o + egui::vec2(4.0, -44.0)], green, Stroke::NONE));
+    painter.rect_filled(egui::Rect::from_center_size(o, egui::vec2(7.0, 7.0)), 0.0, Color32::from_gray(200));
+    painter.text(o + egui::vec2(58.0, 0.0), egui::Align2::LEFT_CENTER, "X", egui::FontId::proportional(11.0), red);
+    painter.text(o + egui::vec2(0.0, -58.0), egui::Align2::CENTER_BOTTOM, "Y", egui::FontId::proportional(11.0), green);
+    // escala gráfica
     let sb = cota_core::project::nice_step(120.0 / xf.scale);
     let px = (sb * xf.scale) as f32;
-    let o = rect.left_bottom() + egui::vec2(14.0, -16.0);
-    painter.line_segment([o, o + egui::vec2(px, 0.0)], Stroke::new(2.0, theme::MUTED));
-    painter.line_segment([o, o + egui::vec2(0.0, -5.0)], Stroke::new(2.0, theme::MUTED));
-    painter.line_segment([o + egui::vec2(px, 0.0), o + egui::vec2(px, -5.0)], Stroke::new(2.0, theme::MUTED));
-    painter.text(o + egui::vec2(px / 2.0, -6.0), egui::Align2::CENTER_BOTTOM, format!("{} m", sb), egui::FontId::proportional(11.0), theme::MUTED);
-    // norte
-    let n = rect.right_top() + egui::vec2(-26.0, 18.0);
-    painter.add(Shape::convex_polygon(vec![n, n + egui::vec2(-7.0, 20.0), n + egui::vec2(0.0, 14.0)], theme::MUTED, Stroke::NONE));
-    painter.add(Shape::closed_line(vec![n, n + egui::vec2(7.0, 20.0), n + egui::vec2(0.0, 14.0)], Stroke::new(1.0, theme::MUTED)));
-    painter.text(n + egui::vec2(0.0, -2.0), egui::Align2::CENTER_BOTTOM, "N", egui::FontId::proportional(12.0), theme::MUTED);
+    let b = rect.left_bottom() + egui::vec2(100.0, -14.0);
+    for i in 0..4 {
+        let x0 = b.x + px / 4.0 * i as f32;
+        let r = egui::Rect::from_min_size(egui::pos2(x0, b.y - 4.0), egui::vec2(px / 4.0, 4.0));
+        if i % 2 == 0 {
+            painter.rect_filled(r, 0.0, theme::MUTED);
+        } else {
+            painter.add(Shape::closed_line(vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], Stroke::new(1.0, theme::MUTED)));
+        }
+    }
+    painter.text(egui::pos2(b.x + px, b.y - 6.0), egui::Align2::CENTER_BOTTOM, format!("{} m", sb), egui::FontId::proportional(11.0), theme::MUTED);
+    // brújula con cubo de vista
+    let c = rect.right_top() + egui::vec2(-62.0, 64.0);
+    let ring = 44.0;
+    painter.circle_stroke(c, ring, Stroke::new(7.0, Color32::from_rgba_unmultiplied(120, 130, 145, 110)));
+    for (txt, ang) in [("N", -90.0f32), ("E", 0.0), ("S", 90.0), ("O", 180.0)] {
+        let a = ang.to_radians();
+        let p = c + egui::vec2(a.cos(), a.sin()) * ring;
+        painter.circle_filled(p, 8.0, Color32::from_rgb(0x3A, 0x42, 0x4F));
+        painter.text(p, egui::Align2::CENTER_CENTER, txt, egui::FontId::proportional(11.0), if txt == "N" { theme::ERROR } else { theme::TEXT });
+    }
+    let cube = egui::Rect::from_center_size(c, egui::vec2(46.0, 46.0));
+    let cube_resp = ui.interact(cube, ui.scope_id().with("viewcube"), egui::Sense::click());
+    painter.rect_filled(cube, 3.0, if cube_resp.hovered() { Color32::from_rgb(0x9C, 0xC4, 0xEC) } else { Color32::from_rgb(0xD6, 0xDB, 0xE2) });
+    painter.add(Shape::closed_line(vec![cube.left_top(), cube.right_top(), cube.right_bottom(), cube.left_bottom()], Stroke::new(1.0, Color32::from_gray(90))));
+    painter.text(c, egui::Align2::CENTER_CENTER, "SUPERIOR", egui::FontId::proportional(9.5), Color32::from_gray(40));
+    if cube_resp.on_hover_text("Vista en planta — clic: zoom extensión").clicked() {
+        app.zoom_extents();
+    }
+    // barra de navegación
+    let items = [
+        (crate::icons::Icon::ZoomExtents, "Zoom extensión", 0),
+        (crate::icons::Icon::ZoomWindow, "Zoom ventana", 1),
+        (crate::icons::Icon::Pan, "Encuadre: arrastre con el botón central o derecho", 2),
+        (crate::icons::Icon::View3d, "Visor 3D (órbita)", 3),
+    ];
+    let top = egui::pos2(rect.right() - 40.0, rect.top() + 130.0);
+    let bar = egui::Rect::from_min_size(top, egui::vec2(30.0, 8.0 + items.len() as f32 * 28.0));
+    painter.rect_filled(bar, 6.0, Color32::from_rgba_unmultiplied(0x3A, 0x42, 0x4F, 220));
+    for (i, (ic, tip, act)) in items.iter().enumerate() {
+        let r = egui::Rect::from_min_size(top + egui::vec2(3.0, 4.0 + i as f32 * 28.0), egui::vec2(24.0, 24.0));
+        let resp = ui.interact(r, ui.scope_id().with(("navbar", i)), egui::Sense::click());
+        if resp.hovered() {
+            painter.rect_filled(r, 3.0, theme::HOVER);
+        }
+        crate::icons::paint(painter, r.shrink(3.0), *ic);
+        if resp.on_hover_text(*tip).clicked() {
+            match act {
+                0 => app.zoom_extents(),
+                1 => app.set_tool(Tool::ZoomWindow(None)),
+                3 => app.view3d.open = true,
+                _ => {}
+            }
+        }
+    }
 }
 
 fn last_point(t: &Tool) -> Option<P2> {

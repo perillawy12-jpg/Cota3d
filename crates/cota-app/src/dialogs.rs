@@ -237,17 +237,35 @@ pub fn open_editor_for(app: &mut App, o: ObjRef) {
 // ======================= paleta de propiedades =======================
 
 pub fn properties(app: &mut App, ui: &mut egui::Ui) {
-    ui.heading(RichText::new("Propiedades").size(15.0));
-    ui.separator();
+    ui.label(RichText::new("Propiedades").strong().size(13.5));
+    let kind = match app.selection.as_slice() {
+        [] => "Sin selección".to_string(),
+        [o] => match o {
+            ObjRef::Entity(id) => app.doc.entities.iter().find(|e| e.id == *id).map(|e| e.geom.type_name().to_string()).unwrap_or_default(),
+            ObjRef::Point(_) => "Punto COGO".into(),
+            ObjRef::Surface(_) => "Superficie TIN".into(),
+            ObjRef::Alignment(_) => "Alineamiento".into(),
+            ObjRef::ProfileView(_) => "Vista de perfil".into(),
+            ObjRef::Corridor(_) => "Obra lineal".into(),
+            ObjRef::SectionView(_) => "Vistas de sección".into(),
+            ObjRef::Structure(..) => "Estructura".into(),
+            ObjRef::Pipe(..) => "Tubería".into(),
+            ObjRef::PNode(..) => "Accesorio a presión".into(),
+            ObjRef::PPipe(..) => "Tubería a presión".into(),
+        },
+        v => format!("Todo ({})", v.len()),
+    };
+    egui::Frame::default().fill(theme::PANEL_DARK).stroke(Stroke::new(1.0, theme::BORDER)).corner_radius(3).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.label(RichText::new(kind).size(13.0));
+    });
+    ui.add_space(4.0);
     egui::ScrollArea::vertical().id_salt("props").show(ui, |ui| {
         if app.selection.is_empty() {
-            ui.label(RichText::new("Sin selección").color(theme::MUTED));
-            ui.add_space(8.0);
-            ui.label(RichText::new("Herramienta").strong());
-            ui.label(app.tool.name());
-            ui.add_space(8.0);
+            ui.label(RichText::new(format!("Comando activo: {}", app.tool.name())).color(theme::MUTED));
+            ui.add_space(6.0);
             ui.label(RichText::new("Opciones de trazado").strong());
-            egui::Grid::new("tool_opts").num_columns(2).show(ui, |ui| {
+            egui::Grid::new("tool_opts").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
                 ui.label("Altura de texto");
                 num(ui, &mut app.text_height, 0.1, 2);
                 ui.end_row();
@@ -307,7 +325,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
                 let Some(s) = app.doc.surface(id).cloned() else { return };
                 ui.label(RichText::new(format!("Superficie TIN «{}»", s.name)).strong());
                 let st = s.tin.stats();
-                egui::Grid::new("sprops").num_columns(2).show(ui, |ui| {
+                egui::Grid::new("sprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
                     for (k, v) in [
                         ("Puntos", st.points.to_string()),
                         ("Triángulos", st.triangles.to_string()),
@@ -331,7 +349,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
             ObjRef::Alignment(id) => {
                 let Some(a) = app.doc.alignment(id).cloned() else { return };
                 ui.label(RichText::new(format!("Alineamiento «{}»", a.name)).strong());
-                egui::Grid::new("aprops").num_columns(2).show(ui, |ui| {
+                egui::Grid::new("aprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
                     ui.label("Longitud");
                     ui.label(format!("{:.3} m", a.length()));
                     ui.end_row();
@@ -359,7 +377,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
                 let Some(mut v) = app.doc.profile_views.iter().find(|v| v.id == id).cloned() else { return };
                 ui.label(RichText::new(&v.name).strong());
                 let before = v.clone();
-                egui::Grid::new("pvprops").num_columns(2).show(ui, |ui| {
+                egui::Grid::new("pvprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
                     ui.label("Exageración vertical");
                     num(ui, &mut v.vexag, 0.5, 1);
                     ui.end_row();
@@ -456,7 +474,7 @@ fn entity_props(app: &mut App, ui: &mut egui::Ui, id: u64) {
     let Some(mut e) = app.doc.entities.iter().find(|e| e.id == id).cloned() else { return };
     let before = e.clone();
     ui.label(RichText::new(e.geom.type_name()).strong());
-    egui::Grid::new("eprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("eprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Capa");
         layer_combo(ui, app, "elayer", &mut e.layer);
         ui.end_row();
@@ -567,7 +585,7 @@ fn point_props(app: &mut App, ui: &mut egui::Ui, n: u32) {
     let Some(mut p) = app.doc.points.iter().find(|p| p.number == n).cloned() else { return };
     let before = p.clone();
     ui.label(RichText::new(format!("Punto COGO {}", n)).strong());
-    egui::Grid::new("ptprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("ptprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Norte");
         num(ui, &mut p.northing, 0.01, 3);
         ui.end_row();
@@ -597,7 +615,7 @@ fn structure_props(app: &mut App, ui: &mut egui::Ui, nid: u64, sid: u64) {
     let inv = net.structure_invert(sid);
     let before = s.clone();
     ui.label(RichText::new(format!("Estructura {} ({})", s.name, net.name)).strong());
-    egui::Grid::new("stprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("stprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Nombre");
         ui.text_edit_singleline(&mut s.name);
         ui.end_row();
@@ -657,7 +675,7 @@ fn pipe_props(app: &mut App, ui: &mut egui::Ui, nid: u64, pid: u64) {
     let res = net.analyze().into_iter().find(|r| r.pipe_id == pid);
     let before = p.clone();
     ui.label(RichText::new(format!("Tubo {} ({})", p.name, net.name)).strong());
-    egui::Grid::new("pprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("pprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Nombre");
         ui.text_edit_singleline(&mut p.name);
         ui.end_row();
@@ -686,7 +704,7 @@ fn pipe_props(app: &mut App, ui: &mut egui::Ui, nid: u64, pid: u64) {
     });
     if let Some(r) = res {
         ui.separator();
-        egui::Grid::new("pres").num_columns(2).show(ui, |ui| {
+        egui::Grid::new("pres").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
             for (k, v) in [
                 ("Longitud", format!("{:.2} m", r.length)),
                 ("Pendiente", format!("{:.3} %", r.slope * 100.0)),
@@ -703,7 +721,7 @@ fn pipe_props(app: &mut App, ui: &mut egui::Ui, nid: u64, pid: u64) {
             }
         });
         if r.issues.is_empty() {
-            ui.label(RichText::new("Cumple las reglas de diseño").color(theme::ACCENT));
+            ui.label(RichText::new("Cumple las reglas de diseño").color(theme::OK));
         }
         for i in r.issues {
             ui.label(RichText::new(i).color(theme::ERROR).size(12.0));
@@ -730,7 +748,7 @@ fn pnode_props(app: &mut App, ui: &mut egui::Ui, nid: u64, sid: u64) {
     let res = net.analyze();
     let before = s.clone();
     ui.label(RichText::new(format!("Nudo {} ({})", s.name, net.name)).strong());
-    egui::Grid::new("pnprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("pnprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Nombre");
         ui.text_edit_singleline(&mut s.name);
         ui.end_row();
@@ -773,7 +791,7 @@ fn ppipe_props(app: &mut App, ui: &mut egui::Ui, nid: u64, pid: u64) {
     let res = net.analyze();
     let before = p.clone();
     ui.label(RichText::new(format!("Tubo a presión {} ({})", p.name, net.name)).strong());
-    egui::Grid::new("ppprops").num_columns(2).show(ui, |ui| {
+    egui::Grid::new("ppprops").striped(true).min_col_width(110.0).num_columns(2).show(ui, |ui| {
         ui.label("Diámetro (m)");
         num(ui, &mut p.diameter, 0.005, 3);
         ui.end_row();
@@ -1175,7 +1193,7 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
         }
         let checks = a.check();
         if checks.is_empty() {
-            ui.label(RichText::new("OK: El alineamiento cumple los chequeos de radio y tangencia").color(theme::ACCENT));
+            ui.label(RichText::new("OK: El alineamiento cumple los chequeos de radio y tangencia").color(theme::OK));
         }
         for w in &checks {
             ui.label(RichText::new(w).color(theme::WARN));
@@ -1936,7 +1954,7 @@ fn network_dlg(app: &mut App, ctx: &egui::Context) {
         });
         let res = net.analyze();
         let bad = res.iter().filter(|r| !r.issues.is_empty()).count();
-        ui.label(if bad == 0 { RichText::new(format!("OK: Los {} tubos cumplen las reglas", res.len())).color(theme::ACCENT) } else { RichText::new(format!("Atención: {} de {} tubos no cumplen (ver tabla)", bad, res.len())).color(theme::WARN) });
+        ui.label(if bad == 0 { RichText::new(format!("OK: Los {} tubos cumplen las reglas", res.len())).color(theme::OK) } else { RichText::new(format!("Atención: {} de {} tubos no cumplen (ver tabla)", bad, res.len())).color(theme::WARN) });
         egui::ScrollArea::vertical().max_height(260.0).id_salt("ntab").show(ui, |ui| {
             egui::Grid::new("pipes_t").striped(true).num_columns(10).show(ui, |ui| {
                 for h in ["Tubo", "De → a", "L (m)", "Ø mm", "Batea ini.", "Batea fin", "S %", "Q L/s", "y/D", "Estado"] {
@@ -1955,7 +1973,7 @@ fn network_dlg(app: &mut App, ctx: &egui::Context) {
                     ui.label(format!("{:.2}", r.q_design));
                     ui.label(format!("{:.2}", r.depth_ratio));
                     if r.issues.is_empty() {
-                        ui.label(RichText::new("Cumple").color(theme::ACCENT));
+                        ui.label(RichText::new("Cumple").color(theme::OK));
                     } else {
                         ui.label(RichText::new("No cumple").color(theme::ERROR)).on_hover_text(r.issues.join("\n"));
                     }

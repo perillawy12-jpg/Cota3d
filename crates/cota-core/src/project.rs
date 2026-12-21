@@ -461,7 +461,8 @@ impl Project {
         s.layer = "C-ROAD-CORR".into();
         s.style.minor_interval = 0.5;
         s.style.show_contours = false;
-        s.style.show_triangles = true;
+        s.style.show_triangles = false;
+        s.style.show_border = false;
         s.tin = tin;
         self.surfaces.push(s);
         Some(id)
@@ -825,7 +826,7 @@ impl Project {
         let col = aci_rgb(self.layer_color(&c.layer));
         let mut out = Vec::new();
         for (code, pts) in c.feature_lines(al) {
-            let w = if code.starts_with("BC") || code.starts_with("CB") { 1.6 } else { 1.0 };
+            let w = if code.starts_with("BC") || code.starts_with("CB") { 1.2 } else { 0.8 };
             let color = if code.starts_with('D') { [170, 130, 90] } else { col };
             out.push(Prim::poly(pts.iter().map(|p| p.xy()).collect(), color, &c.layer, o).width(w));
         }

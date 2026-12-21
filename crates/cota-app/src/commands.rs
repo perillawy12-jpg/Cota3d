@@ -299,6 +299,55 @@ pub fn run(app: &mut App, input: &str) {
             app.changed();
             app.info("Modelo recalculado");
         }
+        "TOOLSPACE" => app.show_prospector = !app.show_prospector,
+        "PROPIEDADES" | "PROPERTIES" | "PROPS" | "PR" => app.show_props = !app.show_props,
+        "LINEACOMANDOS" | "COMMANDLINE" => app.show_cmdline = !app.show_cmdline,
+        "REJILLA" | "GRID" => app.grid = !app.grid,
+        "CONFIG" | "OPCIONES" | "SETTINGS" => app.dialogs.settings = true,
+        "DESDEDXF" => app.dialogs.dxf_to_surface = true,
+        "IMPORTARDXF" | "DXFIN" => {
+            if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).pick_file() {
+                app.open_path(p);
+            }
+        }
+        "IMPORTARLANDXML" | "LANDXMLIN" => {
+            if let Some(p) = rfd::FileDialog::new().add_filter("LandXML", &["xml"]).pick_file() {
+                app.open_path(p);
+            }
+        }
+        "EXPORTARPUNTOS" | "EXPORTPOINTS" => {
+            let s = cota_core::points::export_points(&app.doc.points, cota_core::points::PointFormat::PNEZD);
+            app.save_bytes("puntos.csv", ("CSV", "csv"), s.as_bytes());
+        }
+        "TABLACURVAS" | "TABLAABSCISAS" | "TABLAPVI" => {
+            let aid = app.dialogs.alignment.alignment.or(app.doc.alignments.first().map(|a| a.id));
+            match aid.and_then(|a| app.doc.alignment(a)).cloned() {
+                Some(a) => {
+                    let r = match cmd.as_str() {
+                        "TABLACURVAS" => (format!("Curvas — {}", a.name), a.curve_report()),
+                        "TABLAABSCISAS" => (format!("Abscisas — {}", a.name), a.station_report(10.0)),
+                        _ => match app.doc.profiles.iter().find(|p| p.alignment_id == a.id && matches!(p.kind, cota_core::profile::ProfileKind::Layout { .. })) {
+                            Some(p) => (format!("PVI — {}", p.name), p.pvi_report()),
+                            None => ("PVI".into(), "El alineamiento no tiene rasante".into()),
+                        },
+                    };
+                    app.dialogs.report = Some(r);
+                }
+                None => app.warn("No hay alineamientos"),
+            }
+        }
+        "TABLAVOLUMENES" => match app.doc.sample_groups.first() {
+            Some(g) => app.dialogs.report = Some((format!("Volúmenes — {}", g.name), g.volume_report())),
+            None => app.warn("No hay grupos de secciones"),
+        },
+        "INFORMERED" => match app.doc.pipe_networks.first() {
+            Some(n) => app.dialogs.report = Some((format!("Red {}", n.name), n.report())),
+            None => app.warn("No hay redes por gravedad"),
+        },
+        "INFORMEPRESION" => match app.doc.pressure_networks.first() {
+            Some(n) => app.dialogs.report = Some((format!("Red a presión {}", n.name), n.report())),
+            None => app.warn("No hay redes a presión"),
+        },
         "AYUDA" | "HELP" | "?" => app.dialogs.report = Some(("Comandos de Cota 3D".into(), HELP.into())),
         _ => app.error(format!("Comando desconocido: {}. Escriba AYUDA.", cmd)),
     }

@@ -5,6 +5,9 @@ mod app;
 mod canvas;
 mod commands;
 mod dialogs;
+mod icons;
+mod paper;
+mod ribbon;
 mod theme;
 mod view3d;
 

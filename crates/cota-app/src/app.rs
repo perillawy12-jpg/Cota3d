@@ -105,13 +105,12 @@ impl Tool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Ribbon {
     Inicio,
-    Topografia,
-    Vias,
-    Redes,
-    Dibujo,
-    Planos,
-    Analisis,
+    Insertar,
+    Anotar,
+    Modificar,
+    Analizar,
     Vista,
+    Salida,
 }
 
 pub struct ViewState {
@@ -154,6 +153,13 @@ pub struct App {
     pub fitting_kind: cota_core::pipes::FittingKind,
     pub alignment_radius: f64,
     pub view3d: crate::view3d::View3d,
+    pub toolspace_tab: usize,
+    pub active_layout: Option<u64>,
+    pub paper_center: egui::Pos2,
+    pub paper_scale: f32,
+    pub paper_fit: bool,
+    pub show_cmdline: bool,
+    pub hovered: Option<ObjRef>,
 }
 
 impl App {
@@ -192,6 +198,13 @@ impl App {
             fitting_kind: cota_core::pipes::FittingKind::Junction,
             alignment_radius: 30.0,
             view3d: Default::default(),
+            toolspace_tab: 0,
+            active_layout: None,
+            paper_center: egui::pos2(0.0, 0.0),
+            paper_scale: 1.0,
+            paper_fit: true,
+            show_cmdline: true,
+            hovered: None,
         };
         a.info("Bienvenido a Cota 3D. Escriba AYUDA para ver los comandos, o use la cinta de opciones.");
         a
@@ -389,11 +402,6 @@ impl App {
         self.changed();
     }
 
-    fn title(&self) -> String {
-        let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| self.doc.name.clone());
-        format!("Cota 3D — {}{}", name, if self.dirty { " *" } else { "" })
-    }
-
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let (undo, redo, save, open, new, del, esc, f3, f8, zoom_e) = ctx.input(|i| {
             let c = i.modifiers.command;
@@ -449,394 +457,105 @@ impl App {
     }
 
     // ---------------- paneles ----------------
-    fn menu_bar(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("Archivo", |ui| {
-                if ui.button("Nuevo   Ctrl+N").clicked() {
-                    self.new_project();
-                    ui.close();
-                }
-                if ui.button("Abrir…   Ctrl+O").clicked() {
-                    ui.close();
-                    self.open_dialog();
-                }
-                if ui.button("Guardar   Ctrl+S").clicked() {
-                    ui.close();
-                    self.save(false);
-                }
-                if ui.button("Guardar como…").clicked() {
-                    ui.close();
-                    self.save(true);
-                }
-                ui.separator();
-                if ui.button("Importar puntos (CSV/TXT)…").clicked() {
-                    ui.close();
-                    self.dialogs.import_points.pick();
-                }
-                if ui.button("Importar DXF…").clicked() {
-                    ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).pick_file() {
-                        self.open_path(p);
-                    }
-                }
-                if ui.button("Importar LandXML…").clicked() {
-                    ui.close();
-                    if let Some(p) = rfd::FileDialog::new().add_filter("LandXML", &["xml"]).pick_file() {
-                        self.open_path(p);
-                    }
-                }
-                ui.separator();
-                if ui.button("Exportar DXF…").clicked() {
-                    ui.close();
-                    let b = self.doc.export_dxf(true);
-                    self.save_bytes(&format!("{}.dxf", self.doc.name), ("DXF", "dxf"), &b);
-                }
-                if ui.button("Exportar LandXML…").clicked() {
-                    ui.close();
-                    let x = self.doc.export_landxml();
-                    self.save_bytes(&format!("{}.xml", self.doc.name), ("LandXML", "xml"), x.as_bytes());
-                }
-                if ui.button("Exportar puntos CSV…").clicked() {
-                    ui.close();
-                    let s = cota_core::points::export_points(&self.doc.points, cota_core::points::PointFormat::PNEZD);
-                    self.save_bytes("puntos.csv", ("CSV", "csv"), s.as_bytes());
-                }
-                if ui.button("Planos a PDF…").clicked() {
-                    ui.close();
-                    self.dialogs.layout.open = true;
-                }
-                ui.separator();
-                if ui.button("Abrir ejemplo (topografía + vía + redes)").clicked() {
-                    ui.close();
-                    self.load_sample();
-                }
-                ui.separator();
-                if ui.button("Salir").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-            ui.menu_button("Editar", |ui| {
-                if ui.button("Deshacer   Ctrl+Z").clicked() {
-                    self.do_undo();
-                    ui.close();
-                }
-                if ui.button("Rehacer   Ctrl+Y").clicked() {
-                    self.do_redo();
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Borrar selección   Supr").clicked() {
-                    self.delete_selection();
-                    ui.close();
-                }
-                if ui.button("Recalcular todo").clicked() {
-                    self.checkpoint();
-                    let m = self.doc.rebuild_all();
-                    for s in m {
-                        self.warn(s);
-                    }
-                    self.changed();
-                    self.info("Modelo recalculado");
-                    ui.close();
-                }
-                if ui.button("Configuración del dibujo…").clicked() {
-                    self.dialogs.settings = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Vista", |ui| {
-                ui.checkbox(&mut self.show_prospector, "Prospector");
-                ui.checkbox(&mut self.show_props, "Propiedades");
-                ui.checkbox(&mut self.grid, "Cuadrícula");
-                if ui.button("Zoom extensión").clicked() {
-                    self.zoom_extents();
-                    ui.close();
-                }
-                if ui.button("Visor 3D").clicked() {
-                    self.view3d.open = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Ayuda", |ui| {
-                if ui.button("Comandos").clicked() {
-                    self.dialogs.report = Some(("Comandos de Cota 3D".into(), crate::commands::HELP.into()));
-                    ui.close();
-                }
-                if ui.button("Acerca de Cota 3D").clicked() {
-                    self.dialogs.report = Some((
-                        "Acerca de".into(),
-                        "Cota 3D 1.0 — diseño civil de escritorio para uso interno de la oficina.\n\nTopografía, superficies TIN, vías (alineamientos, perfiles, corredores, secciones, volúmenes), redes por gravedad y a presión, dibujo CAD, planos PDF, DXF y LandXML.\n\nEscrito desde cero en Rust; no contiene código ni recursos de Autodesk.".into(),
-                    ));
-                    ui.close();
-                }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(self.title()).color(theme::MUTED));
-            });
-        });
+    pub fn window_title(&self) -> String {
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| format!("{}.cota", self.doc.name));
+        format!("Cota 3D  —  {}{}", name, if self.dirty { " *" } else { "" })
     }
 
-    fn ribbon_button(ui: &mut egui::Ui, icon: &str, label: &str, tip: &str) -> bool {
-        let _ = icon;
-        let b = egui::Button::new(RichText::new(label).size(12.5)).min_size(egui::vec2(72.0, 34.0));
-        ui.add(b).on_hover_text(tip).clicked()
-    }
-
-    fn ribbon(&mut self, ui: &mut egui::Ui) {
+    fn tree_node(ui: &mut egui::Ui, ic: crate::icons::Icon, text: impl Into<String>, selected: bool) -> egui::Response {
         ui.horizontal(|ui| {
-            for (r, name) in [
-                (Ribbon::Inicio, "Inicio"),
-                (Ribbon::Topografia, "Topografía"),
-                (Ribbon::Vias, "Vías"),
-                (Ribbon::Redes, "Redes"),
-                (Ribbon::Dibujo, "Dibujo"),
-                (Ribbon::Planos, "Planos"),
-                (Ribbon::Analisis, "Análisis"),
-                (Ribbon::Vista, "Vista"),
-            ] {
-                let sel = self.ribbon == r;
-                let t = RichText::new(name).color(if sel { theme::ACCENT } else { theme::TEXT });
-                if ui.selectable_label(sel, t).clicked() {
-                    self.ribbon = r;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            crate::icons::icon(ui, ic, 15.0);
+            ui.selectable_label(selected, RichText::new(text.into()).size(12.5))
+        })
+        .inner
+    }
+
+    fn collection(ui: &mut egui::Ui, id: &str, ic: crate::icons::Icon, title: String, open: bool, body: impl FnOnce(&mut egui::Ui)) {
+        let idd = ui.make_persistent_id(id);
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), idd, open)
+            .show_header(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                crate::icons::icon(ui, ic, 15.0);
+                ui.label(RichText::new(title).size(12.5));
+            })
+            .body(|ui| body(ui));
+    }
+
+    fn toolspace(&mut self, ui: &mut egui::Ui) {
+        // pestañas verticales a la izquierda, contenido a la derecha
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (strip, _) = ui.allocate_exact_size(egui::vec2(24.0, ui.available_height()), egui::Sense::hover());
+            ui.painter().rect_filled(strip, 0.0, theme::TABSTRIP);
+            let mut y = strip.top() + 4.0;
+            for (i, name) in ["Prospector", "Configuración", "Caja de herramientas"].iter().enumerate() {
+                let galley = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(12.0), theme::TEXT);
+                let h = galley.size().x + 18.0;
+                let r = egui::Rect::from_min_size(egui::pos2(strip.left(), y), egui::vec2(24.0, h));
+                let resp = ui.interact(r, ui.scope_id().with(("ts_tab", i)), egui::Sense::click());
+                let sel = self.toolspace_tab == i;
+                if sel {
+                    ui.painter().rect_filled(r, 0.0, theme::PANEL);
+                    ui.painter().line_segment([r.left_top(), r.left_bottom()], egui::Stroke::new(2.0, theme::ACCENT));
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, 0.0, theme::HOVER);
                 }
+                let col = if sel { theme::TEXT } else { theme::MUTED };
+                let g2 = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(12.0), col);
+                let pos = egui::pos2(r.center().x - g2.size().y / 2.0, r.bottom() - 9.0);
+                ui.painter().add(egui::Shape::Text(egui::epaint::TextShape::new(pos, g2, col).with_angle(-std::f32::consts::FRAC_PI_2)));
+                if resp.clicked() {
+                    self.toolspace_tab = i;
+                }
+                y += h + 2.0;
             }
-        });
-        ui.separator();
-        egui::ScrollArea::horizontal().id_salt("ribbon_scroll").show(ui, |ui| {
-            ui.horizontal(|ui| match self.ribbon {
-                Ribbon::Inicio => {
-                    if Self::ribbon_button(ui, "⬇", "Puntos", "Importar puntos desde CSV/TXT") {
-                        self.dialogs.import_points.pick();
-                    }
-                    if Self::ribbon_button(ui, "◭", "Superficie", "Crear superficie TIN") {
-                        self.dialogs.create_surface.open = true;
-                    }
-                    if Self::ribbon_button(ui, "↝", "Alineamiento", "Trazar alineamiento por PI") {
-                        self.set_tool(Tool::Alignment(vec![]));
-                    }
-                    if Self::ribbon_button(ui, "📈", "Perfil", "Perfiles: terreno, rasante y vista") {
-                        self.dialogs.profile.open = true;
-                    }
-                    if Self::ribbon_button(ui, "🛣", "Corredor", "Crear o editar corredor") {
-                        self.dialogs.corridor.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⫼", "Secciones", "Líneas de muestreo, secciones y volúmenes") {
-                        self.dialogs.sections.open = true;
-                    }
-                    if Self::ribbon_button(ui, "◎", "Red gravedad", "Alcantarillado sanitario o pluvial") {
-                        self.dialogs.network.open = true;
-                    }
-                    if Self::ribbon_button(ui, "💧", "Red presión", "Acueducto / red a presión") {
-                        self.dialogs.pressure.open = true;
-                    }
-                    if Self::ribbon_button(ui, "▦", "Capas", "Administrador de capas") {
-                        self.dialogs.layers = true;
-                    }
-                    if Self::ribbon_button(ui, "🗎", "Plano PDF", "Presentaciones y exportación a PDF") {
-                        self.dialogs.layout.open = true;
-                    }
-                }
-                Ribbon::Topografia => {
-                    if Self::ribbon_button(ui, "⬇", "Importar", "Importar puntos") {
-                        self.dialogs.import_points.pick();
-                    }
-                    if Self::ribbon_button(ui, "✚", "Punto COGO", "Crear puntos con clic") {
-                        self.set_tool(Tool::CogoPoint);
-                    }
-                    if Self::ribbon_button(ui, "☰", "Editor", "Tabla de puntos") {
-                        self.dialogs.points_table = true;
-                    }
-                    if Self::ribbon_button(ui, "⛶", "Grupos", "Grupos de puntos") {
-                        self.dialogs.point_groups = true;
-                    }
-                    if Self::ribbon_button(ui, "◭", "Superficie", "Crear superficie") {
-                        self.dialogs.create_surface.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⚟", "Propiedades", "Estilo, estadísticas, análisis y volúmenes de superficie") {
-                        self.dialogs.surface_props.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⟋", "Quiebre", "Agregar línea de quiebre a la superficie") {
-                        if let Some(s) = self.doc.surfaces.first().map(|s| s.id) {
-                            let sid = self.dialogs.surface_props.surface.unwrap_or(s);
-                            self.set_tool(Tool::Breakline { surface: sid, pts: vec![] });
-                        } else {
-                            self.warn("Primero cree una superficie");
-                        }
-                    }
-                    if Self::ribbon_button(ui, "⬠", "Contorno", "Contorno exterior de la superficie") {
-                        if let Some(s) = self.doc.surfaces.first().map(|s| s.id) {
-                            let sid = self.dialogs.surface_props.surface.unwrap_or(s);
-                            self.set_tool(Tool::Boundary { surface: sid, pts: vec![] });
-                        } else {
-                            self.warn("Primero cree una superficie");
-                        }
-                    }
-                    if Self::ribbon_button(ui, "⌖", "Cota", "Consultar cota y pendiente en un punto") {
-                        self.set_tool(Tool::SpotElevation);
-                    }
-                    if Self::ribbon_button(ui, "⇪", "Desde DXF", "Agregar puntos/polilíneas 3D seleccionadas a una superficie") {
-                        self.dialogs.dxf_to_surface = true;
-                    }
-                }
-                Ribbon::Vias => {
-                    if Self::ribbon_button(ui, "↝", "Alineamiento", "Trazar alineamiento por PI") {
-                        self.set_tool(Tool::Alignment(vec![]));
-                    }
-                    if Self::ribbon_button(ui, "⟿", "De polilínea", "Convertir la polilínea seleccionada en alineamiento") {
-                        crate::commands::run(self, "ALINPOL");
-                    }
-                    if Self::ribbon_button(ui, "✎", "Editar alin.", "Tabla de PI, radios y chequeos") {
-                        self.dialogs.alignment.open = true;
-                    }
-                    if Self::ribbon_button(ui, "📈", "Perfiles", "Perfil de terreno, rasante y vista") {
-                        self.dialogs.profile.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⊥", "Ensamblaje", "Editor de sección típica") {
-                        self.dialogs.assembly.open = true;
-                    }
-                    if Self::ribbon_button(ui, "🛣", "Corredor", "Crear o reconstruir corredor") {
-                        self.dialogs.corridor.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⫼", "Secciones", "Secciones transversales y volúmenes") {
-                        self.dialogs.sections.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⌗", "Abs./Desp.", "Consultar abscisa y desplazamiento") {
-                        if let Some(a) = self.doc.alignments.first().map(|a| a.id) {
-                            self.set_tool(Tool::StationOffset(self.dialogs.alignment.alignment.unwrap_or(a)));
-                        } else {
-                            self.warn("No hay alineamientos");
-                        }
-                    }
-                }
-                Ribbon::Redes => {
-                    if Self::ribbon_button(ui, "◎", "Gravedad", "Red de alcantarillado") {
-                        self.dialogs.network.open = true;
-                    }
-                    if Self::ribbon_button(ui, "💧", "Presión", "Red de acueducto") {
-                        self.dialogs.pressure.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⚠", "Interferencias", "Chequeo de cruces entre redes") {
-                        crate::commands::run(self, "INTERFERENCIAS");
-                    }
-                    if Self::ribbon_button(ui, "🌧", "Hidrología", "Método racional y tiempo de concentración") {
-                        self.dialogs.hydrology = true;
-                    }
-                }
-                Ribbon::Dibujo => {
-                    for (icon, label, cmd) in [
-                        ("╱", "Línea", "LINEA"),
-                        ("⟋", "Polilínea", "PLINEA"),
-                        ("○", "Círculo", "CIRCULO"),
-                        ("◠", "Arco", "ARCO"),
-                        ("·", "Punto", "PUNTO"),
-                        ("T", "Texto", "TEXTO"),
-                        ("↔", "Cota", "COTA"),
-                        ("✥", "Mover", "MOVER"),
-                        ("⧉", "Copiar", "COPIAR"),
-                        ("⟳", "Rotar", "ROTAR"),
-                        ("S", "Escala", "ESCALA"),
-                        ("M", "Simetría", "SIMETRIA"),
-                        ("✖", "Borrar", "BORRAR"),
-                        ("📏", "Distancia", "DIST"),
-                        ("⬚", "Área", "AREA"),
-                    ] {
-                        if Self::ribbon_button(ui, icon, label, cmd) {
-                            crate::commands::run(self, cmd);
-                        }
-                    }
-                    if Self::ribbon_button(ui, "▦", "Capas", "Administrador de capas") {
-                        self.dialogs.layers = true;
-                    }
-                }
-                Ribbon::Planos => {
-                    if Self::ribbon_button(ui, "🗎", "Presentación", "Crear y exportar planos PDF") {
-                        self.dialogs.layout.open = true;
-                    }
-                    if Self::ribbon_button(ui, "⇩", "DXF", "Exportar todo a DXF") {
-                        let b = self.doc.export_dxf(true);
-                        self.save_bytes(&format!("{}.dxf", self.doc.name), ("DXF", "dxf"), &b);
-                    }
-                    if Self::ribbon_button(ui, "⇩", "LandXML", "Exportar LandXML") {
-                        let x = self.doc.export_landxml();
-                        self.save_bytes(&format!("{}.xml", self.doc.name), ("LandXML", "xml"), x.as_bytes());
-                    }
-                    if Self::ribbon_button(ui, "⚙", "Escala texto", "Altura de texto y escala de anotación") {
-                        self.dialogs.settings = true;
-                    }
-                }
-                Ribbon::Analisis => {
-                    if Self::ribbon_button(ui, "⚟", "Superficie", "Estadísticas, análisis y volúmenes") {
-                        self.dialogs.surface_props.open = true;
-                    }
-                    if Self::ribbon_button(ui, "Σ", "Cantidades", "Informe general de cantidades") {
-                        let r = self.doc.quantities_report();
-                        self.dialogs.report = Some(("Informe de cantidades".into(), r));
-                    }
-                    if Self::ribbon_button(ui, "⫼", "Volúmenes", "Volúmenes por secciones y masas") {
-                        self.dialogs.sections.open = true;
-                    }
-                    if Self::ribbon_button(ui, "🌧", "Hidrología", "Método racional, Kirpich, FAA") {
-                        self.dialogs.hydrology = true;
-                    }
-                    if Self::ribbon_button(ui, "⌖", "Cota", "Consultar cota") {
-                        self.set_tool(Tool::SpotElevation);
-                    }
-                    if Self::ribbon_button(ui, "📏", "Distancia", "Medir distancia") {
-                        self.set_tool(Tool::Distance(vec![]));
-                    }
-                }
-                Ribbon::Vista => {
-                    if Self::ribbon_button(ui, "⛶", "Extensión", "Zoom a todo") {
-                        self.zoom_extents();
-                    }
-                    if Self::ribbon_button(ui, "⬚", "Ventana", "Zoom ventana") {
-                        self.set_tool(Tool::ZoomWindow(None));
-                    }
-                    if Self::ribbon_button(ui, "🧊", "Visor 3D", "Vista 3D orbitable") {
-                        self.view3d.open = true;
-                    }
-                    if Self::ribbon_button(ui, "#", "Cuadrícula", "Mostrar u ocultar cuadrícula") {
-                        self.grid = !self.grid;
-                    }
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new(["Prospector", "Configuración", "Caja de herramientas"][self.toolspace_tab]).strong().size(13.5));
+                ui.separator();
+                match self.toolspace_tab {
+                    0 => self.prospector(ui),
+                    1 => self.settings_tab(ui),
+                    _ => self.toolbox_tab(ui),
                 }
             });
         });
     }
 
     fn prospector(&mut self, ui: &mut egui::Ui) {
-        ui.heading(RichText::new("Prospector").size(15.0));
-        ui.add_space(2.0);
+        use crate::icons::Icon as I;
         egui::ScrollArea::vertical().id_salt("prospector").show(ui, |ui| {
             let mut select: Option<ObjRef> = None;
             let mut open_dialog: Option<&str> = None;
             let mut zoom_to: Option<BBox> = None;
-            egui::CollapsingHeader::new(RichText::new(format!("{}", self.doc.name)).strong()).default_open(true).show(ui, |ui| {
-                egui::CollapsingHeader::new(format!("Puntos ({})", self.doc.points.len())).id_salt("p_pts").show(ui, |ui| {
-                    if ui.small_button("Abrir editor de puntos").clicked() {
+            let n_pts = self.doc.points.len();
+            Self::collection(ui, "p_root", I::Folder, self.doc.name.clone(), true, |ui| {
+                Self::collection(ui, "p_pts", I::Points, format!("Puntos ({})", n_pts), false, |ui| {
+                    if ui.small_button("Editor de puntos…").clicked() {
                         open_dialog = Some("points");
                     }
                     for p in self.doc.points.iter().take(300) {
                         let r = ObjRef::Point(p.number);
-                        if ui.selectable_label(self.selection.contains(&r), format!("{}  {:.2}  {}", p.number, p.elevation, p.desc)).clicked() {
+                        if Self::tree_node(ui, I::CogoPoint, format!("{}  {:.2}  {}", p.number, p.elevation, p.desc), self.selection.contains(&r)).clicked() {
                             select = Some(r);
                         }
                     }
-                    if self.doc.points.len() > 300 {
-                        ui.label(RichText::new(format!("… y {} más (use el editor)", self.doc.points.len() - 300)).color(theme::MUTED));
+                    if n_pts > 300 {
+                        ui.label(RichText::new(format!("… y {} más (use el editor)", n_pts - 300)).color(theme::MUTED));
                     }
                 });
-                egui::CollapsingHeader::new(format!("Grupos de puntos ({})", self.doc.point_groups.len())).id_salt("p_grp").show(ui, |ui| {
+                Self::collection(ui, "p_grp", I::PointGroups, format!("Grupos de puntos ({})", self.doc.point_groups.len()), false, |ui| {
                     for g in &self.doc.point_groups {
-                        let n = g.select(&self.doc.points).len();
-                        if ui.selectable_label(false, format!("{} ({})", g.name, n)).clicked() {
+                        if Self::tree_node(ui, I::PointGroups, format!("{} ({})", g.name, g.select(&self.doc.points).len()), false).clicked() {
                             open_dialog = Some("groups");
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Superficies ({})", self.doc.surfaces.len())).id_salt("p_srf").default_open(true).show(ui, |ui| {
+                Self::collection(ui, "p_srf", I::Surface, format!("Superficies ({})", self.doc.surfaces.len()), true, |ui| {
                     for s in &self.doc.surfaces {
                         let r = ObjRef::Surface(s.id);
-                        let resp = ui.selectable_label(self.selection.contains(&r), format!("{}", s.name));
+                        let resp = Self::tree_node(ui, I::Surface, &s.name, self.selection.contains(&r));
                         if resp.clicked() {
                             select = Some(r);
                         }
@@ -845,10 +564,10 @@ impl App {
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Alineamientos ({})", self.doc.alignments.len())).id_salt("p_al").default_open(true).show(ui, |ui| {
+                Self::collection(ui, "p_al", I::Alignment, format!("Alineamientos ({})", self.doc.alignments.len()), true, |ui| {
                     for a in &self.doc.alignments {
                         let r = ObjRef::Alignment(a.id);
-                        let resp = ui.selectable_label(self.selection.contains(&r), format!("{}  ({:.1} m)", a.name, a.length()));
+                        let resp = Self::tree_node(ui, I::Alignment, format!("{}  ({:.1} m)", a.name, a.length()), self.selection.contains(&r));
                         if resp.clicked() {
                             select = Some(r);
                         }
@@ -857,81 +576,82 @@ impl App {
                         }
                         ui.indent(("prof", a.id), |ui| {
                             for p in self.doc.profiles.iter().filter(|p| p.alignment_id == a.id) {
-                                if ui.selectable_label(false, RichText::new(format!("{}", p.name)).size(12.0)).clicked() {
+                                if Self::tree_node(ui, I::Profile, &p.name, false).clicked() {
                                     open_dialog = Some("profile");
                                 }
                             }
                             for v in self.doc.profile_views.iter().filter(|p| p.alignment_id == a.id) {
                                 let r = ObjRef::ProfileView(v.id);
-                                if ui.selectable_label(self.selection.contains(&r), RichText::new(format!("{}", v.name)).size(12.0)).clicked() {
+                                if Self::tree_node(ui, I::ProfileView, &v.name, self.selection.contains(&r)).clicked() {
                                     select = Some(r);
                                 }
                             }
                         });
                     }
                 });
-                egui::CollapsingHeader::new(format!("Ensamblajes ({})", self.doc.assemblies.len())).id_salt("p_asm").show(ui, |ui| {
+                Self::collection(ui, "p_asm", I::Assembly, format!("Ensamblajes ({})", self.doc.assemblies.len()), false, |ui| {
                     for a in &self.doc.assemblies {
-                        if ui.selectable_label(false, format!("{}", a.name)).clicked() {
+                        if Self::tree_node(ui, I::Assembly, &a.name, false).clicked() {
                             open_dialog = Some("assembly");
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Corredores ({})", self.doc.corridors.len())).id_salt("p_cor").show(ui, |ui| {
+                Self::collection(ui, "p_cor", I::Corridor, format!("Obras lineales ({})", self.doc.corridors.len()), false, |ui| {
                     for c in &self.doc.corridors {
                         let r = ObjRef::Corridor(c.id);
-                        if ui.selectable_label(self.selection.contains(&r), format!("{} ({} secciones)", c.name, c.sections.len())).clicked() {
+                        if Self::tree_node(ui, I::Corridor, format!("{} ({} secciones)", c.name, c.sections.len()), self.selection.contains(&r)).clicked() {
                             select = Some(r);
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Grupos de secciones ({})", self.doc.sample_groups.len())).id_salt("p_sec").show(ui, |ui| {
+                Self::collection(ui, "p_sec", I::SampleLines, format!("Grupos de líneas de muestreo ({})", self.doc.sample_groups.len()), false, |ui| {
                     for g in &self.doc.sample_groups {
-                        if ui.selectable_label(false, format!("{} ({})", g.name, g.sections.len())).clicked() {
+                        if Self::tree_node(ui, I::SampleLines, format!("{} ({})", g.name, g.sections.len()), false).clicked() {
                             open_dialog = Some("sections");
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Redes por gravedad ({})", self.doc.pipe_networks.len())).id_salt("p_net").show(ui, |ui| {
+                Self::collection(ui, "p_net", I::PipeNetwork, format!("Redes de tuberías ({})", self.doc.pipe_networks.len()), false, |ui| {
                     for n in &self.doc.pipe_networks {
-                        ui.label(format!("{} — {} ({} pozos, {} tubos)", n.name, n.kind.label(), n.structures.len(), n.pipes.len()));
-                        ui.indent(("net", n.id), |ui| {
+                        Self::collection(ui, &format!("net{}", n.id), I::PipeNetwork, format!("{} — {}", n.name, n.kind.label()), false, |ui| {
                             for s in &n.structures {
                                 let r = ObjRef::Structure(n.id, s.id);
-                                if ui.selectable_label(self.selection.contains(&r), RichText::new(&s.name).size(12.0)).clicked() {
+                                if Self::tree_node(ui, I::Structure, &s.name, self.selection.contains(&r)).clicked() {
                                     select = Some(r);
                                 }
                             }
                             for p in &n.pipes {
                                 let r = ObjRef::Pipe(n.id, p.id);
-                                if ui.selectable_label(self.selection.contains(&r), RichText::new(format!("{} Ø{:.0}", p.name, p.diameter * 1000.0)).size(12.0)).clicked() {
+                                if Self::tree_node(ui, I::Pipe, format!("{} Ø{:.0}", p.name, p.diameter * 1000.0), self.selection.contains(&r)).clicked() {
                                     select = Some(r);
                                 }
                             }
                         });
                     }
                 });
-                egui::CollapsingHeader::new(format!("Redes a presión ({})", self.doc.pressure_networks.len())).id_salt("p_pres").show(ui, |ui| {
+                Self::collection(ui, "p_pres", I::PressureNetwork, format!("Redes a presión ({})", self.doc.pressure_networks.len()), false, |ui| {
                     for n in &self.doc.pressure_networks {
-                        if ui.selectable_label(false, format!("{} ({} nudos, {} tubos)", n.name, n.nodes.len(), n.pipes.len())).clicked() {
+                        if Self::tree_node(ui, I::PressureNetwork, format!("{} ({} nudos)", n.name, n.nodes.len()), false).clicked() {
                             open_dialog = Some("pressure");
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Presentaciones ({})", self.doc.layouts.len())).id_salt("p_lay").show(ui, |ui| {
+                Self::collection(ui, "p_lay", I::Layout, format!("Presentaciones ({})", self.doc.layouts.len()), false, |ui| {
                     for l in &self.doc.layouts {
-                        if ui.selectable_label(false, format!("{} ({} 1:{:.0})", l.name, l.paper, l.scale)).clicked() {
-                            open_dialog = Some("layout");
+                        let resp = Self::tree_node(ui, I::Layout, format!("{} ({} 1:{:.0})", l.name, l.paper, l.scale), self.active_layout == Some(l.id));
+                        if resp.clicked() {
+                            self.active_layout = Some(l.id);
+                            self.paper_fit = true;
                         }
                     }
                 });
-                egui::CollapsingHeader::new(format!("Entidades CAD ({})", self.doc.entities.len())).id_salt("p_ent").show(ui, |ui| {
+                Self::collection(ui, "p_ent", I::Entities, format!("Entidades AutoCAD ({})", self.doc.entities.len()), false, |ui| {
                     let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
                     for e in &self.doc.entities {
                         *counts.entry(e.geom.type_name()).or_insert(0) += 1;
                     }
                     for (k, v) in counts {
-                        ui.label(format!("{}: {}", k, v));
+                        ui.label(RichText::new(format!("{}: {}", k, v)).size(12.0));
                     }
                 });
             });
@@ -946,6 +666,7 @@ impl App {
             }
             if let Some(b) = zoom_to {
                 if !b.is_empty() {
+                    self.active_layout = None;
                     self.zoom_request = Some(b);
                 }
             }
@@ -956,68 +677,197 @@ impl App {
                 Some("assembly") => self.dialogs.assembly.open = true,
                 Some("sections") => self.dialogs.sections.open = true,
                 Some("pressure") => self.dialogs.pressure.open = true,
-                Some("layout") => self.dialogs.layout.open = true,
                 _ => {}
             }
         });
     }
 
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        use crate::icons::Icon as I;
+        egui::ScrollArea::vertical().id_salt("settings_tab").show(ui, |ui| {
+            Self::collection(ui, "s_dwg", I::Settings, self.doc.name.clone(), true, |ui| {
+                ui.label(RichText::new("Sistema de coordenadas").color(theme::MUTED).size(11.5));
+                ui.label(RichText::new(&self.doc.settings.coordinate_system).size(12.0));
+                egui::Grid::new("s_grid").striped(true).num_columns(2).min_col_width(120.0).show(ui, |ui| {
+                    ui.label("Unidades");
+                    ui.label("Metros");
+                    ui.end_row();
+                    ui.label("Escala de anotación");
+                    ui.label(format!("1:{:.0}", self.doc.settings.annotation_scale));
+                    ui.end_row();
+                    ui.label("Altura de texto");
+                    ui.label(format!("{:.1} mm", self.doc.settings.text_height_mm));
+                    ui.end_row();
+                });
+                if ui.button("Editar configuración del dibujo…").clicked() {
+                    self.dialogs.settings = true;
+                }
+            });
+            Self::collection(ui, "s_srf", I::Surface, "Superficie — estilos".into(), true, |ui| {
+                for s in &self.doc.surfaces {
+                    if Self::tree_node(ui, I::SurfaceProps, format!("{}: curvas cada {:.2} m", s.name, s.style.minor_interval), false).clicked() {
+                        self.dialogs.surface_props.surface = Some(s.id);
+                        self.dialogs.surface_props.open = true;
+                    }
+                }
+            });
+            Self::collection(ui, "s_al", I::Alignment, "Alineamiento — criterios de diseño".into(), false, |ui| {
+                for a in &self.doc.alignments {
+                    if Self::tree_node(ui, I::AlignEdit, format!("{}: {:.0} km/h, e = {:.0} %", a.name, a.design_speed, a.e_max * 100.0), false).clicked() {
+                        self.dialogs.alignment.alignment = Some(a.id);
+                        self.dialogs.alignment.open = true;
+                    }
+                }
+            });
+            Self::collection(ui, "s_net", I::PipeNetwork, "Red de tuberías — reglas".into(), false, |ui| {
+                for n in &self.doc.pipe_networks {
+                    if Self::tree_node(ui, I::PipeNetwork, format!("{}: cob. {:.2} m, S mín. {:.2} %", n.name, n.rules.min_cover, n.rules.min_slope * 100.0), false).clicked() {
+                        self.dialogs.network.network = Some(n.id);
+                        self.dialogs.network.open = true;
+                    }
+                }
+            });
+            Self::collection(ui, "s_lay", I::Layers, format!("Capas ({})", self.doc.layers.len()), false, |ui| {
+                for l in &self.doc.layers {
+                    ui.horizontal(|ui| {
+                        let (r, p) = ui.allocate_painter(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                        p.rect_filled(r.rect, 2.0, theme::rgb(cota_core::cad::aci_rgb(l.color)));
+                        ui.label(RichText::new(&l.name).size(12.0).color(if l.on { theme::TEXT } else { theme::MUTED }));
+                    });
+                }
+                if ui.button("Administrador de capas…").clicked() {
+                    self.dialogs.layers = true;
+                }
+            });
+        });
+    }
+
+    fn toolbox_tab(&mut self, ui: &mut egui::Ui) {
+        use crate::icons::Icon as I;
+        let mut cmd: Option<&str> = None;
+        Self::collection(ui, "tb_rep", I::Report, "Administrador de informes".into(), true, |ui| {
+            for (l, c) in [
+                ("Informe de cantidades", "CANTIDADES"),
+                ("Tabla de curvas horizontales", "TABLACURVAS"),
+                ("Abscisas del alineamiento", "TABLAABSCISAS"),
+                ("Tabla de PVI", "TABLAPVI"),
+                ("Volúmenes por secciones", "TABLAVOLUMENES"),
+                ("Informe de red de tuberías", "INFORMERED"),
+                ("Informe de red a presión", "INFORMEPRESION"),
+                ("Exportar puntos CSV", "EXPORTARPUNTOS"),
+            ] {
+                if Self::tree_node(ui, I::Report, l, false).clicked() {
+                    cmd = Some(c);
+                }
+            }
+        });
+        Self::collection(ui, "tb_tools", I::Settings, "Herramientas".into(), true, |ui| {
+            for (ic, l, c) in [(I::Hydrology, "Hidrología (racional)", "HIDROLOGIA"), (I::Interference, "Interferencias", "INTERFERENCIAS"), (I::Rotate, "Recalcular modelo", "RECALCULAR")] {
+                if Self::tree_node(ui, ic, l, false).clicked() {
+                    cmd = Some(c);
+                }
+            }
+        });
+        if let Some(c) = cmd {
+            crate::commands::run(self, c);
+        }
+    }
+
     fn command_line(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().id_salt("log").max_height(70.0).stick_to_bottom(true).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("log").max_height(54.0).stick_to_bottom(true).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             let start = self.log.len().saturating_sub(200);
             for (c, s) in &self.log[start..] {
                 ui.label(RichText::new(s).color(*c).monospace().size(12.0));
             }
         });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(self.tool.prompt()).color(theme::ACCENT).monospace());
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.cmd).id(egui::Id::unique("cmdline")).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace).hint_text("Escriba un comando o coordenadas x,y"));
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let c = std::mem::take(&mut self.cmd);
-                if c.trim().is_empty() {
-                    if self.tool != Tool::Select {
-                        self.finish_tool(true);
-                    } else if !self.last_command.is_empty() {
-                        let lc = self.last_command.clone();
-                        crate::commands::run(self, &lc);
+        egui::Frame::default().fill(theme::CMD_BG).corner_radius(3).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                crate::icons::icon(ui, crate::icons::Icon::CommandLine, 18.0);
+                ui.label(RichText::new(self.tool.prompt()).color(theme::ACCENT).monospace());
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.cmd)
+                        .id(egui::Id::unique("cmdline"))
+                        .frame(egui::Frame::NONE)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("Escriba un comando"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let c = std::mem::take(&mut self.cmd);
+                    if c.trim().is_empty() {
+                        if self.tool != Tool::Select {
+                            self.finish_tool(true);
+                        } else if !self.last_command.is_empty() {
+                            let lc = self.last_command.clone();
+                            crate::commands::run(self, &lc);
+                        }
+                    } else {
+                        crate::commands::run(self, &c);
                     }
-                } else {
-                    crate::commands::run(self, &c);
+                    resp.request_focus();
                 }
-                resp.request_focus();
-            }
+            });
         });
+    }
+
+    fn status_toggle(ui: &mut egui::Ui, on: &mut bool, text: &str, tip: &str) {
+        let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), if *on { theme::TEXT } else { theme::MUTED });
+        let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 14.0, 20.0), egui::Sense::click());
+        if *on {
+            ui.painter().rect_filled(r, 3.0, egui::Color32::from_rgb(0x2C, 0x5F, 0x9E));
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 3.0, theme::HOVER);
+        }
+        ui.painter().galley(r.center() - galley.size() / 2.0, galley, theme::TEXT);
+        if resp.on_hover_text(tip).clicked() {
+            *on = !*on;
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if let Some(m) = self.mouse_world {
-                ui.label(RichText::new(format!("E {:.3}   N {:.3}", m.x, m.y)).monospace());
-                if let Some(s) = self.doc.surfaces.iter().find(|s| !s.tin.is_empty()) {
-                    if let Some(z) = s.tin.elevation_at(m) {
-                        ui.label(RichText::new(format!("Z {:.3} ({})", z, s.name)).monospace().color(theme::MUTED));
+            ui.spacing_mut().item_spacing.x = 3.0;
+            match (self.active_layout, self.mouse_world) {
+                (None, Some(m)) => {
+                    ui.label(RichText::new(format!("{:.4}, {:.4}", m.x, m.y)).monospace().size(12.0));
+                    if let Some(s) = self.doc.surfaces.iter().find(|s| !s.tin.is_empty()) {
+                        if let Some(z) = s.tin.elevation_at(m) {
+                            ui.label(RichText::new(format!(", {:.3}", z)).monospace().size(12.0).color(theme::MUTED));
+                        }
                     }
+                }
+                _ => {
+                    ui.label(RichText::new(" ").monospace());
                 }
             }
             ui.separator();
-            ui.toggle_value(&mut self.snap, "REFENT (F3)");
-            ui.toggle_value(&mut self.ortho, "ORTO (F8)");
-            ui.toggle_value(&mut self.grid, "REJILLA");
+            let mut model = self.active_layout.is_none();
+            let label = if model { "MODELO" } else { "PAPEL" };
+            Self::status_toggle(ui, &mut model, label, "Espacio modelo / presentación");
+            if model && self.active_layout.is_some() {
+                self.active_layout = None;
+            }
+            Self::status_toggle(ui, &mut self.grid, "REJILLA", "Rejilla");
+            Self::status_toggle(ui, &mut self.ortho, "ORTO", "Modo ortogonal (F8)");
+            Self::status_toggle(ui, &mut self.snap, "REFENT", "Referencia a objetos (F3)");
             ui.separator();
-            ui.label("Capa actual:");
-            let cur = self.doc.current_layer.clone();
-            egui::ComboBox::from_id_salt("curlayer").selected_text(&cur).show_ui(ui, |ui| {
-                let names: Vec<String> = self.doc.layers.iter().map(|l| l.name.clone()).collect();
-                for n in names {
-                    if ui.selectable_label(n == cur, &n).clicked() {
-                        self.doc.current_layer = n;
+            ui.label(RichText::new("Escala de anotación").size(11.5).color(theme::MUTED));
+            let cur = self.doc.settings.annotation_scale;
+            egui::ComboBox::from_id_salt("annoscale").width(70.0).selected_text(format!("1:{:.0}", cur)).show_ui(ui, |ui| {
+                for s in [100.0, 200.0, 250.0, 500.0, 750.0, 1000.0, 2000.0, 2500.0, 5000.0] {
+                    if ui.selectable_label(cur == s, format!("1:{:.0}", s)).clicked() {
+                        self.checkpoint();
+                        self.doc.settings.annotation_scale = s;
+                        self.changed();
                     }
                 }
             });
-            ui.separator();
-            ui.label(RichText::new(format!("Escala anot. 1:{:.0}", self.doc.settings.annotation_scale)).color(theme::MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(self.doc.settings.coordinate_system.clone()).color(theme::MUTED).size(11.0));
+                Self::status_toggle(ui, &mut self.show_props, "PROPIEDADES", "Paleta de propiedades");
+                Self::status_toggle(ui, &mut self.show_prospector, "TOOLSPACE", "Toolspace");
+                ui.separator();
+                ui.label(RichText::new(format!("Metros  ·  {}", self.doc.settings.coordinate_system)).color(theme::MUTED).size(11.0));
             });
         });
     }
@@ -1037,6 +887,29 @@ impl App {
                 "alineamiento" => self.dialogs.alignment.open = true,
                 "corredor" => self.dialogs.corridor.open = true,
                 "capas" => self.dialogs.layers = true,
+                "papel" => {
+                    self.active_layout = self.doc.layouts.first().map(|l| l.id);
+                    self.paper_fit = true;
+                }
+                "seleccion" => {
+                    if let Some(n) = self.doc.pipe_networks.first() {
+                        if let Some(p) = n.pipes.get(2) {
+                            self.selection = vec![ObjRef::Pipe(n.id, p.id)];
+                        }
+                    }
+                }
+                z if z.starts_with("pestana:") => {
+                    self.ribbon = match &z[8..] {
+                        "analizar" => Ribbon::Analizar,
+                        "salida" => Ribbon::Salida,
+                        "insertar" => Ribbon::Insertar,
+                        "modificar" => Ribbon::Modificar,
+                        "vista" => Ribbon::Vista,
+                        "anotar" => Ribbon::Anotar,
+                        _ => Ribbon::Inicio,
+                    };
+                }
+                z if z.starts_with("toolspace:") => self.toolspace_tab = z[10..].parse().unwrap_or(0),
                 "analisis" => {
                     if let Some(s) = self.doc.surfaces.first_mut() {
                         s.style.analysis = cota_core::surface::AnalysisMode::Elevations;
@@ -1068,14 +941,16 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
         self.shortcuts(&ctx);
-        egui::Panel::top("menu").frame(egui::Frame::default().fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::top("ribbon").frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 4))).show(ui, |ui| self.ribbon(ui));
-        egui::Panel::bottom("status").frame(egui::Frame::default().fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| self.status_bar(ui));
-        egui::Panel::bottom("cmd").resizable(true).frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(6, 4))).show(ui, |ui| self.command_line(ui));
+        egui::Panel::top("titlebar").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| crate::ribbon::title_row(self, ui));
+        egui::Panel::top("ribbon").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 0 })).show(ui, |ui| crate::ribbon::show(self, ui));
+        egui::Panel::bottom("status").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.status_bar(ui));
+        if self.show_cmdline {
+            egui::Panel::bottom("cmd").resizable(true).frame(egui::Frame::default().fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| self.command_line(ui));
+        }
         if self.show_prospector {
-            egui::Panel::left("prospector").resizable(true).default_size(260.0).frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::same(6))).show(ui, |ui| self.prospector(ui));
+            egui::Panel::left("toolspace").resizable(true).default_size(290.0).frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin { left: 0, right: 6, top: 4, bottom: 4 })).show(ui, |ui| self.toolspace(ui));
         }
         if self.show_props {
             egui::Panel::right("props").resizable(true).default_size(300.0).frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::same(6))).show(ui, |ui| crate::dialogs::properties(self, ui));
