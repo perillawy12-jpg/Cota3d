@@ -160,6 +160,8 @@ pub struct App {
     pub paper_fit: bool,
     pub show_cmdline: bool,
     pub hovered: Option<ObjRef>,
+    pub cmd_history: Vec<String>,
+    pub hist_idx: Option<usize>,
 }
 
 impl App {
@@ -205,6 +207,8 @@ impl App {
             paper_fit: true,
             show_cmdline: true,
             hovered: None,
+            cmd_history: vec![],
+            hist_idx: None,
         };
         a.info("Bienvenido a Cota 3D. Escriba AYUDA para ver los comandos, o use la cinta de opciones.");
         a
@@ -400,6 +404,90 @@ impl App {
         }
         self.info(format!("{} objetos borrados", n));
         self.changed();
+    }
+
+    /// Como en AutoCAD: lo que se escribe sin tener otro campo activo va a la línea de comandos.
+    pub fn capture_typing(&mut self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let mut submit = false;
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) => {
+                    for ch in t.chars() {
+                        if ch == ' ' {
+                            let first = self.cmd.split_whitespace().next().unwrap_or("").to_string();
+                            let has_args = crate::commands::takes_args(&first) && self.tool == Tool::Select;
+                            if self.cmd.is_empty() || !has_args {
+                                // el espacio funciona como Enter
+                                submit = true;
+                                break;
+                            }
+                            self.cmd.push(' ');
+                        } else if !ch.is_control() {
+                            self.cmd.push(ch);
+                            self.hist_idx = None;
+                        }
+                    }
+                }
+                egui::Event::Key { key, pressed: true, modifiers, .. } if !modifiers.command => match key {
+                    egui::Key::Backspace => {
+                        self.cmd.pop();
+                    }
+                    egui::Key::Enter => submit = true,
+                    egui::Key::Tab => {
+                        if let Some((name, _)) = crate::commands::suggestions(&self.cmd).first() {
+                            self.cmd = name.to_string();
+                        }
+                    }
+                    egui::Key::ArrowUp if !self.cmd_history.is_empty() => {
+                        let i = match self.hist_idx {
+                            None => self.cmd_history.len() - 1,
+                            Some(i) => i.saturating_sub(1),
+                        };
+                        self.hist_idx = Some(i);
+                        self.cmd = self.cmd_history[i].clone();
+                    }
+                    egui::Key::ArrowDown => {
+                        if let Some(i) = self.hist_idx {
+                            if i + 1 < self.cmd_history.len() {
+                                self.hist_idx = Some(i + 1);
+                                self.cmd = self.cmd_history[i + 1].clone();
+                            } else {
+                                self.hist_idx = None;
+                                self.cmd.clear();
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            if submit {
+                break;
+            }
+        }
+        if submit {
+            self.submit_cmd();
+        }
+    }
+
+    /// Ejecuta lo escrito; si está vacío termina la herramienta o repite el último comando.
+    pub fn submit_cmd(&mut self) {
+        let c = std::mem::take(&mut self.cmd);
+        self.hist_idx = None;
+        if c.trim().is_empty() {
+            if self.tool != Tool::Select {
+                self.finish_tool(true);
+            } else if !self.last_command.is_empty() {
+                let lc = self.last_command.clone();
+                crate::commands::run(self, &lc);
+            }
+        } else {
+            crate::commands::run(self, &c);
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -781,7 +869,9 @@ impl App {
                 ui.label(RichText::new(s).color(*c).monospace().size(12.0));
             }
         });
-        egui::Frame::default().fill(theme::CMD_BG).corner_radius(3).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
+        let sugg = if self.tool == Tool::Select { crate::commands::suggestions(&self.cmd) } else { vec![] };
+        let mut picked: Option<&str> = None;
+        let frame = egui::Frame::default().fill(theme::CMD_BG).corner_radius(3).inner_margin(egui::Margin::symmetric(6, 3)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 crate::icons::icon(ui, crate::icons::Icon::CommandLine, 18.0);
                 ui.label(RichText::new(self.tool.prompt()).color(theme::ACCENT).monospace());
@@ -794,21 +884,42 @@ impl App {
                         .hint_text("Escriba un comando"),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let c = std::mem::take(&mut self.cmd);
-                    if c.trim().is_empty() {
-                        if self.tool != Tool::Select {
-                            self.finish_tool(true);
-                        } else if !self.last_command.is_empty() {
-                            let lc = self.last_command.clone();
-                            crate::commands::run(self, &lc);
-                        }
-                    } else {
-                        crate::commands::run(self, &c);
+                    self.submit_cmd();
+                    // devolver el foco al dibujo: lo siguiente que se escriba seguirá llegando aquí
+                    resp.surrender_focus();
+                }
+                // cursor parpadeante cuando se escribe sin hacer clic en la línea
+                if !resp.has_focus() && !self.cmd.is_empty() {
+                    let t = ui.input(|i| i.time);
+                    if (t * 2.0) as i64 % 2 == 0 {
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let w = ui.painter().layout_no_wrap(self.cmd.clone(), font, theme::TEXT).size().x;
+                        let x = resp.rect.left() + w + 2.0;
+                        ui.painter().line_segment([egui::pos2(x, resp.rect.top() + 2.0), egui::pos2(x, resp.rect.bottom() - 2.0)], egui::Stroke::new(1.5, theme::TEXT));
                     }
-                    resp.request_focus();
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                 }
             });
         });
+        if !sugg.is_empty() {
+            let at = frame.response.rect.left_top();
+            egui::Area::new(egui::Id::unique("cmd_sugg")).order(egui::Order::Foreground).fixed_pos(at).pivot(egui::Align2::LEFT_BOTTOM).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).fill(theme::PANEL_DARK).show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    for (i, (name, desc)) in sugg.iter().enumerate() {
+                        let txt = RichText::new(format!("{:<16} {}", name, desc)).monospace().size(12.0).color(if i == 0 { theme::TEXT } else { theme::MUTED });
+                        if ui.selectable_label(i == 0, txt).clicked() {
+                            picked = Some(name);
+                        }
+                    }
+                    ui.label(RichText::new("Enter o espacio ejecuta · Tab completa · ↑ historial").size(11.0).color(theme::MUTED));
+                });
+            });
+        }
+        if let Some(n) = picked {
+            self.cmd.clear();
+            crate::commands::run(self, n);
+        }
     }
 
     fn status_toggle(ui: &mut egui::Ui, on: &mut bool, text: &str, tip: &str) {
@@ -943,6 +1054,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
         self.shortcuts(&ctx);
+        self.capture_typing(&ctx);
         egui::Panel::top("titlebar").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| crate::ribbon::title_row(self, ui));
         egui::Panel::top("ribbon").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 0 })).show(ui, |ui| crate::ribbon::show(self, ui));
         egui::Panel::bottom("status").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.status_bar(ui));

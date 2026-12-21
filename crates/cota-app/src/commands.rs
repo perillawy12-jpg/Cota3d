@@ -65,6 +65,101 @@ o polares (@dist<ángulo). Enter o clic derecho termina; Esc cancela.
 F3 activa/desactiva referencias a objetos; F8 el modo ortogonal.
 Rueda: zoom en el cursor. Botón central o derecho arrastrando: encuadre.";
 
+/// Comandos para el autocompletado de la línea de comandos: (nombre, alias, descripción).
+pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
+    ("LINEA", "L, LINE", "Dibuja líneas"),
+    ("PLINEA", "PL, PLINE", "Polilínea"),
+    ("CIRCULO", "C, CIRCLE", "Círculo por centro y radio"),
+    ("ARCO", "A, ARC", "Arco por 3 puntos"),
+    ("PUNTO", "PO, POINT", "Punto CAD"),
+    ("TEXTO", "T, TEXT", "Texto: TEXTO <altura> <contenido>"),
+    ("COTA", "DIM", "Cota alineada"),
+    ("MOVER", "M, MOVE", "Desplazar la selección"),
+    ("COPIAR", "CO, COPY", "Copiar la selección"),
+    ("ROTAR", "RO, ROTATE", "Girar la selección"),
+    ("ESCALA", "SC, SCALE", "Escalar la selección"),
+    ("SIMETRIA", "MI, MIRROR", "Simetría de la selección"),
+    ("BORRAR", "B, E, ERASE", "Borrar la selección"),
+    ("DIST", "DI", "Medir distancia"),
+    ("AREA", "AA", "Medir área"),
+    ("CAPA", "LA, LAYER", "Administrador de capas"),
+    ("ZOOM", "Z", "ZOOM E / ZOOM V"),
+    ("ZE", "", "Zoom extensión"),
+    ("ZW", "ZV", "Zoom ventana"),
+    ("DESHACER", "U, UNDO", "Deshacer"),
+    ("REHACER", "REDO", "Rehacer"),
+    ("IMPORTARPUNTOS", "IP, IMPORTPOINTS", "Importar puntos CSV/TXT"),
+    ("PUNTOCOGO", "COGO", "Crear puntos COGO"),
+    ("EDITORPUNTOS", "POINTEDITOR", "Tabla de puntos"),
+    ("GRUPOS", "POINTGROUPS", "Grupos de puntos"),
+    ("SUPERFICIE", "SUP, SURFACE", "Crear superficie TIN"),
+    ("PROPSUP", "SURFACEPROPERTIES", "Propiedades, análisis y volúmenes de superficie"),
+    ("QUIEBRE", "BREAKLINE", "Línea de quiebre"),
+    ("CONTORNO", "BOUNDARY", "Contorno de superficie"),
+    ("COTAPUNTO", "ID, SPOT", "Cota y pendiente en un punto"),
+    ("ALINEAMIENTO", "AL, ALIGNMENT", "Alineamiento por PI"),
+    ("ALINPOL", "", "Alineamiento desde polilínea"),
+    ("EDITARALIN", "EDITALIGNMENT", "Editar alineamiento"),
+    ("PERFIL", "PROFILE", "Perfiles y vista de perfil"),
+    ("ENSAMBLAJE", "ASSEMBLY", "Sección típica"),
+    ("CORREDOR", "CORRIDOR", "Obra lineal"),
+    ("SECCIONES", "SECTIONS", "Secciones y volúmenes"),
+    ("ABSDESP", "STATIONOFFSET", "Abscisa y desplazamiento"),
+    ("RED", "PIPENETWORK", "Red de tuberías por gravedad"),
+    ("PRESION", "PRESSURENETWORK", "Red a presión"),
+    ("INTERFERENCIAS", "INTERFERENCE", "Cruces entre redes"),
+    ("HIDROLOGIA", "HYDROLOGY", "Método racional"),
+    ("CANTIDADES", "QUANTITIES", "Informe de cantidades"),
+    ("PLANO", "LAYOUT, PDF", "Presentaciones y PDF"),
+    ("EXPORTARDXF", "DXFOUT", "Exportar DXF"),
+    ("EXPORTARLANDXML", "LANDXMLOUT", "Exportar LandXML"),
+    ("EXPORTARPUNTOS", "EXPORTPOINTS", "Exportar puntos CSV"),
+    ("IMPORTARDXF", "DXFIN", "Importar DXF"),
+    ("IMPORTARLANDXML", "LANDXMLIN", "Importar LandXML"),
+    ("GUARDAR", "SAVE", "Guardar"),
+    ("ABRIR", "OPEN", "Abrir"),
+    ("NUEVO", "NEW", "Nuevo proyecto"),
+    ("VISOR3D", "3D, ORBIT", "Visor 3D"),
+    ("RECALCULAR", "REGEN, REBUILD", "Recalcular el modelo"),
+    ("CONFIG", "OPCIONES", "Configuración del dibujo"),
+    ("REJILLA", "GRID", "Rejilla"),
+    ("PROPIEDADES", "PR, PROPS", "Paleta de propiedades"),
+    ("TOOLSPACE", "", "Toolspace"),
+    ("TABLACURVAS", "", "Tabla de curvas"),
+    ("TABLAPVI", "", "Tabla de PVI"),
+    ("EJEMPLO", "SAMPLE", "Proyecto de ejemplo"),
+    ("AYUDA", "HELP, ?", "Lista de comandos"),
+];
+
+/// Comandos que reciben argumentos en la misma línea: en ellos el espacio no ejecuta.
+pub fn takes_args(word: &str) -> bool {
+    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z")
+}
+
+/// Sugerencias para lo escrito (por nombre o alias).
+pub fn suggestions(typed: &str) -> Vec<(&'static str, &'static str)> {
+    let t = typed.trim().to_uppercase();
+    if t.is_empty() || t.contains(' ') || t.contains(',') || t.starts_with('@') || t.chars().next().map(|c| c.is_ascii_digit() || c == '-').unwrap_or(false) {
+        return vec![];
+    }
+    let mut v: Vec<(usize, usize, &'static str, &'static str)> = Vec::new();
+    for (idx, (name, alias, desc)) in COMMAND_LIST.iter().enumerate() {
+        let alias_hit = alias.split(',').map(str::trim).any(|a| !a.is_empty() && a.starts_with(&t));
+        let exact_alias = alias.split(',').map(str::trim).any(|a| a == t);
+        if *name == t || exact_alias {
+            v.push((0, idx, name, desc));
+        } else if name.starts_with(&t) {
+            v.push((1, idx, name, desc));
+        } else if alias_hit {
+            v.push((2, idx, name, desc));
+        } else if name.contains(&t) {
+            v.push((3, idx, name, desc));
+        }
+    }
+    v.sort_by_key(|x| (x.0, x.1));
+    v.into_iter().take(8).map(|x| (x.2, x.3)).collect()
+}
+
 fn parse_coord(s: &str, last: Option<P2>) -> Option<P2> {
     let s = s.trim();
     let (rel, body) = if let Some(b) = s.strip_prefix('@') { (true, b) } else { (false, s) };
@@ -158,12 +253,32 @@ pub fn run(app: &mut App, input: &str) {
         app.finish_tool(false);
     }
     app.log.push((crate::theme::MUTED, format!("Comando: {}", raw)));
+    if app.cmd_history.last().map(|l| l != raw).unwrap_or(true) {
+        app.cmd_history.push(raw.to_string());
+    }
+    app.hist_idx = None;
     let mut it = raw.split_whitespace();
     let cmd = it.next().unwrap_or("").to_uppercase();
     let args: Vec<String> = it.map(|s| s.to_string()).collect();
-    app.last_command = cmd.clone();
+    if dispatch(app, &cmd, &args) {
+        app.last_command = cmd;
+        return;
+    }
+    // autocompletar: lo escrito a medias ejecuta la primera sugerencia, como en AutoCAD
+    if let Some((name, _)) = suggestions(&cmd).first() {
+        app.log.push((crate::theme::MUTED, format!("→ {}", name)));
+        if dispatch(app, name, &args) {
+            app.last_command = name.to_string();
+            return;
+        }
+    }
+    app.error(format!("Comando desconocido: {}. Escriba AYUDA.", cmd));
+}
+
+/// Ejecuta un comando conocido; devuelve false si el nombre no existe.
+fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
     let arg_f = |i: usize| args.get(i).and_then(|s| s.replace(',', ".").parse::<f64>().ok());
-    match cmd.as_str() {
+    match cmd {
         "LINEA" | "LINE" | "L" => app.set_tool(Tool::Line(vec![])),
         "PLINEA" | "PLINE" | "PL" => app.set_tool(Tool::Polyline(vec![])),
         "CIRCULO" | "CIRCLE" | "C" => app.set_tool(Tool::Circle(vec![])),
@@ -323,7 +438,7 @@ pub fn run(app: &mut App, input: &str) {
             let aid = app.dialogs.alignment.alignment.or(app.doc.alignments.first().map(|a| a.id));
             match aid.and_then(|a| app.doc.alignment(a)).cloned() {
                 Some(a) => {
-                    let r = match cmd.as_str() {
+                    let r = match cmd {
                         "TABLACURVAS" => (format!("Curvas — {}", a.name), a.curve_report()),
                         "TABLAABSCISAS" => (format!("Abscisas — {}", a.name), a.station_report(10.0)),
                         _ => match app.doc.profiles.iter().find(|p| p.alignment_id == a.id && matches!(p.kind, cota_core::profile::ProfileKind::Layout { .. })) {
@@ -349,8 +464,9 @@ pub fn run(app: &mut App, input: &str) {
             None => app.warn("No hay redes a presión"),
         },
         "AYUDA" | "HELP" | "?" => app.dialogs.report = Some(("Comandos de Cota 3D".into(), HELP.into())),
-        _ => app.error(format!("Comando desconocido: {}. Escriba AYUDA.", cmd)),
+        _ => return false,
     }
+    true
 }
 
 fn sel_tool(app: &mut App, t: Tool) {
@@ -534,5 +650,68 @@ mod flow_tests {
         let mut a = App::new();
         run(&mut a, "XYZ");
         assert!(a.log.last().unwrap().1.contains("desconocido"));
+    }
+}
+
+#[cfg(test)]
+mod typing_tests {
+    //! Escribir sin hacer clic en la línea de comandos, como en AutoCAD.
+    use crate::app::{App, Tool};
+
+    fn key(k: egui::Key) -> egui::Event {
+        egui::Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    fn feed(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let raw = egui::RawInput { events, ..Default::default() };
+        let mut out = ctx.run_ui(raw, |ui| app.capture_typing(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn typing_goes_to_command_line_and_space_submits() {
+        let ctx = egui::Context::default();
+        let mut a = App::new();
+        feed(&mut a, &ctx, vec![egui::Event::Text("l".into())]);
+        assert_eq!(a.cmd, "l");
+        feed(&mut a, &ctx, vec![egui::Event::Text(" ".into())]);
+        assert!(matches!(a.tool, Tool::Line(_)), "L + espacio inicia LINEA");
+        assert!(a.cmd.is_empty());
+        feed(&mut a, &ctx, vec![egui::Event::Text("0,0".into()), key(egui::Key::Enter)]);
+        feed(&mut a, &ctx, vec![egui::Event::Text("10,0".into()), key(egui::Key::Enter)]);
+        assert_eq!(a.doc.entities.len(), 1);
+        // espacio con la línea vacía termina el comando
+        feed(&mut a, &ctx, vec![egui::Event::Text(" ".into())]);
+        assert_eq!(a.tool, Tool::Select);
+        // Enter vacío repite el último comando
+        feed(&mut a, &ctx, vec![key(egui::Key::Enter)]);
+        assert!(matches!(a.tool, Tool::Line(_)));
+        a.finish_tool(false);
+        // retroceso y comandos con argumentos (el espacio no ejecuta)
+        feed(&mut a, &ctx, vec![egui::Event::Text("TEXTOX".into()), key(egui::Key::Backspace), egui::Event::Text(" 2 Hola".into())]);
+        assert_eq!(a.cmd, "TEXTO 2 Hola");
+        feed(&mut a, &ctx, vec![key(egui::Key::Enter)]);
+        assert_eq!(a.tool, Tool::Text);
+        assert_eq!(a.text_value, "Hola");
+        a.finish_tool(false);
+        // historial con flecha arriba
+        feed(&mut a, &ctx, vec![key(egui::Key::ArrowUp)]);
+        assert_eq!(a.cmd, "TEXTO 2 Hola");
+        // Tab completa con la primera sugerencia
+        a.cmd = "superf".into();
+        feed(&mut a, &ctx, vec![key(egui::Key::Tab)]);
+        assert_eq!(a.cmd, "SUPERFICIE");
+        assert!(super::suggestions("al").iter().any(|s| s.0 == "ALINEAMIENTO"));
+        assert_eq!(super::suggestions("ali")[0].0, "ALINEAMIENTO");
+        assert_eq!(super::suggestions("l")[0].0, "LINEA");
+        // "circ" + espacio ejecuta CIRCULO
+        a.cmd.clear();
+        feed(&mut a, &ctx, vec![egui::Event::Text("circ ".into())]);
+        assert!(matches!(a.tool, Tool::Circle(_)));
+        a.finish_tool(false);
+        // un comando desconocido no queda como último comando
+        let before = a.last_command.clone();
+        feed(&mut a, &ctx, vec![egui::Event::Text("qqq".into()), key(egui::Key::Enter)]);
+        assert_eq!(a.last_command, before);
     }
 }

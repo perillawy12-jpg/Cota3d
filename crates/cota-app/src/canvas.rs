@@ -244,6 +244,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    // entrada dinámica: lo que se escribe aparece junto al cursor
+    if let (Some(h), false) = (hover, app.cmd.is_empty()) {
+        let g = painter.layout_no_wrap(app.cmd.clone(), egui::FontId::monospace(12.5), theme::TEXT);
+        let r = egui::Rect::from_min_size(h + egui::vec2(18.0, 14.0), g.size() + egui::vec2(12.0, 6.0));
+        painter.rect_filled(r, 3.0, Color32::from_rgb(0x2C, 0x5F, 0x9E));
+        painter.galley(r.min + egui::vec2(6.0, 3.0), g, theme::TEXT);
+    }
     // objeto bajo el cursor (resaltado previo)
     app.hovered = match (app.tool == Tool::Select, app.mouse_world) {
         (true, Some(m)) => cota_core::project::pick(&app.prims, m, 6.0 / xf.scale),
@@ -340,9 +347,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     if resp.clicked_by(egui::PointerButton::Secondary) && app.tool != Tool::Select {
-        app.finish_tool(true);
-    }
-    if resp.hovered() && app.tool != Tool::Select && ui.input(|i| i.key_pressed(egui::Key::Enter)) && app.cmd.is_empty() {
         app.finish_tool(true);
     }
     // indicador de herramienta
