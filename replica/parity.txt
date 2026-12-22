@@ -1,13 +1,13 @@
-Parity: 94.8 / 100
+Parity: 94.5 / 100
 
-features 94.8  (64 counted, must-haves 42 of 42 done)
+features 94.5  (65 counted, must-haves 42 of 42 done)
 
 By area, weakest first
 - informes                      50.0  (1 features)
 - estilos                       50.0  (1 features)
 - planos                        85.7  (3 features)
+- cad                           92.9  (13 features)
 - vias                          93.8  (19 features)
-- cad                           94.1  (12 features)
 - redes                         97.9  (10 features)
 - topografia                   100.0  (4 features)
 - superficies                  100.0  (12 features)
@@ -23,10 +23,10 @@ Missing, in build order
 - [could] vias: Curvas espirales (clotoide), no  (pendiente para la versión 2)
 - [could] vias: Peraltes, no  (pendiente para la versión 2)
 - [could] vias: Regresion horizontal desde datos de levantamiento (2027), no  (pendiente para la versión 2)
+- [could] cad: Leer y guardar DWG nativo, partial  (abre y guarda DWG (2000–2018) usando accoreconsole de AutoCAD/Civil 3D, ODA File Converter o LibreDWG; los objetos de Civil 3D llegan como proxies)
 - [could] redes: Chequeo de interferencias entre redes, partial  (gravedad contra presión; no gravedad contra gravedad)
 
 Left out on purpose (not scored)
-- Leer y guardar DWG nativo: formato cerrado de Autodesk; requiere SDK pagado de ODA
 - Analisis de drenaje InfoDrainage: motor propietario de Autodesk en la nube
 - Autodesk Assistant (IA): servicio de Autodesk
 - Forma Data Management y data shortcuts en la nube: servicio en la nube de Autodesk

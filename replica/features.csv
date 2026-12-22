@@ -63,7 +63,7 @@ Planos de planta-perfil automaticos,planos,could,yes,no,pendiente para la versi�
 Visor 3D (Model Viewer) orbitable,visualizacion,should,yes,yes,
 Informes de alineamiento perfil volumenes,informes,should,yes,partial,"informes CSV de curvas, abscisas, PVI, volúmenes, redes y cantidades"
 Estilos de objeto configurables,estilos,should,yes,partial,estilos de superficie y capas/colores; no hay biblioteca de estilos con nombre
-Leer y guardar DWG nativo,cad,could,yes,skip,formato cerrado de Autodesk; requiere SDK pagado de ODA
+Leer y guardar DWG nativo,cad,could,yes,partial,"abre y guarda DWG (2000–2018) usando accoreconsole de AutoCAD/Civil 3D, ODA File Converter o LibreDWG; los objetos de Civil 3D llegan como proxies"
 Analisis de drenaje InfoDrainage,redes,could,yes,skip,motor propietario de Autodesk en la nube
 Autodesk Assistant (IA),productividad,could,yes,skip,servicio de Autodesk
 Forma Data Management y data shortcuts en la nube,colaboracion,could,yes,skip,servicio en la nube de Autodesk

@@ -333,6 +333,9 @@ pub struct DxfImport {
     pub entities: Vec<Geometry>,
     pub entity_layers: Vec<(String, Option<u8>)>,
     pub skipped: HashMap<String, usize>,
+    /// Objetos de Civil 3D u otras aplicaciones que vienen como proxies (sin geometría legible).
+    pub proxies: usize,
+    pub blocks_expanded: usize,
 }
 
 fn strip_mtext(s: &str) -> String {
@@ -347,7 +350,6 @@ fn strip_mtext(s: &str) -> String {
                 Some('{') => out.push('{'),
                 Some('}') => out.push('}'),
                 Some(_) => {
-                    // código de formato hasta ';'
                     for d in chars.by_ref() {
                         if d == ';' {
                             break;
@@ -363,151 +365,528 @@ fn strip_mtext(s: &str) -> String {
     out
 }
 
-/// Lee un DXF ASCII.
+type Pairs = Vec<(i32, String)>;
+
+/// Un registro DXF con sus subregistros (vértices de POLYLINE, atributos de INSERT).
+#[derive(Debug, Clone, Default)]
+struct Rec {
+    kind: String,
+    pairs: Pairs,
+    verts: Vec<Pairs>,
+    attribs: Vec<Pairs>,
+}
+
+impl Rec {
+    fn get(&self, code: i32) -> Option<&str> {
+        self.pairs.iter().find(|p| p.0 == code).map(|p| p.1.trim())
+    }
+    fn f(&self, code: i32) -> f64 {
+        self.get(code).and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    }
+    fn fo(&self, code: i32, def: f64) -> f64 {
+        self.get(code).and_then(|s| s.parse().ok()).unwrap_or(def)
+    }
+    fn i(&self, code: i32) -> i64 {
+        self.get(code).and_then(|s| s.parse::<f64>().ok()).map(|v| v as i64).unwrap_or(0)
+    }
+}
+
+fn pf(p: &Pairs, code: i32) -> f64 {
+    p.iter().find(|x| x.0 == code).and_then(|x| x.1.trim().parse().ok()).unwrap_or(0.0)
+}
+
+struct Block {
+    base: P3,
+    recs: Vec<Rec>,
+}
+
+/// Transformación afín 2D (más escala y desplazamiento en Z) de una inserción de bloque.
+#[derive(Clone, Copy, Debug)]
+struct Xf {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+    sz: f64,
+    oz: f64,
+}
+
+impl Xf {
+    fn id() -> Self {
+        Xf { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, sz: 1.0, oz: 0.0 }
+    }
+    fn p(&self, q: P2) -> P2 {
+        P2::new(self.a * q.x + self.c * q.y + self.e, self.b * q.x + self.d * q.y + self.f)
+    }
+    fn p3(&self, q: P3) -> P3 {
+        let r = self.p(q.xy());
+        P3::new(r.x, r.y, q.z * self.sz + self.oz)
+    }
+    fn det(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+    fn scale(&self) -> f64 {
+        self.det().abs().sqrt()
+    }
+    fn rot(&self) -> f64 {
+        self.b.atan2(self.a)
+    }
+    fn uniform(&self) -> bool {
+        let sx = self.a.hypot(self.b);
+        let sy = self.c.hypot(self.d);
+        (sx - sy).abs() < 1e-9 * sx.max(1.0) && self.det() > 0.0
+    }
+    /// self ∘ o (primero o, luego self)
+    fn then_parent(&self, parent: &Xf) -> Xf {
+        Xf {
+            a: parent.a * self.a + parent.c * self.b,
+            b: parent.b * self.a + parent.d * self.b,
+            c: parent.a * self.c + parent.c * self.d,
+            d: parent.b * self.c + parent.d * self.d,
+            e: parent.a * self.e + parent.c * self.f + parent.e,
+            f: parent.b * self.e + parent.d * self.f + parent.f,
+            sz: self.sz * parent.sz,
+            oz: self.oz * parent.sz + parent.oz,
+        }
+    }
+    fn insert(ins: P3, base: P3, sx: f64, sy: f64, sz: f64, rot: f64) -> Xf {
+        let (s, c) = rot.sin_cos();
+        let (a, b, cc, d) = (c * sx, s * sx, -s * sy, c * sy);
+        Xf { a, b, c: cc, d, e: ins.x - (a * base.x + cc * base.y), f: ins.y - (b * base.x + d * base.y), sz, oz: ins.z - sz * base.z }
+    }
+}
+
+/// Puntos de un segmento con abultamiento (bulge) de polilínea.
+fn bulge_points(p1: P2, p2: P2, bulge: f64) -> Vec<P2> {
+    if bulge.abs() < 1e-9 {
+        return vec![p2];
+    }
+    let theta = 4.0 * bulge.atan();
+    let chord = p1.dist(p2);
+    if chord < 1e-12 {
+        return vec![p2];
+    }
+    let r = chord / (2.0 * (theta / 2.0).sin());
+    let mid = p1.lerp(p2, 0.5);
+    let dir = p2.sub(p1).norm();
+    let h = r * (theta / 2.0).cos();
+    let center = mid.add(dir.perp().scale(h));
+    let a0 = (p1.y - center.y).atan2(p1.x - center.x);
+    let n = ((theta.abs() / (std::f64::consts::PI / 24.0)).ceil() as usize).max(2);
+    (1..=n).map(|k| {
+        let a = a0 + theta * k as f64 / n as f64;
+        P2::new(center.x + r.abs() * a.cos(), center.y + r.abs() * a.sin())
+    }).collect()
+}
+
+/// Evaluación de B-spline (de Boor) para curvas SPLINE.
+fn bspline(ctrl: &[P3], knots: &[f64], degree: usize, samples: usize) -> Vec<P3> {
+    let n = ctrl.len();
+    if n < 2 || knots.len() < n + degree + 1 || degree == 0 {
+        return ctrl.to_vec();
+    }
+    let (t0, t1) = (knots[degree], knots[n]);
+    let mut out = Vec::with_capacity(samples + 1);
+    for s in 0..=samples {
+        let t = t0 + (t1 - t0) * s as f64 / samples as f64;
+        let mut k = degree;
+        while k < n - 1 && t >= knots[k + 1] {
+            k += 1;
+        }
+        let mut d: Vec<P3> = (0..=degree).map(|j| ctrl[(j + k - degree).min(n - 1)]).collect();
+        for r in 1..=degree {
+            for j in (r..=degree).rev() {
+                let i = j + k - degree;
+                let den = knots[i + degree - r + 1] - knots[i];
+                let alpha = if den.abs() < 1e-12 { 0.0 } else { (t - knots[i]) / den };
+                let (pa, pb) = (d[j - 1], d[j]);
+                d[j] = P3::new(pa.x + (pb.x - pa.x) * alpha, pa.y + (pb.y - pa.y) * alpha, pa.z + (pb.z - pa.z) * alpha);
+            }
+        }
+        out.push(d[degree]);
+    }
+    out
+}
+
+struct Ctx<'a> {
+    blocks: &'a HashMap<String, Block>,
+    out: &'a mut DxfImport,
+}
+
+fn emit(ctx: &mut Ctx, g: Geometry, layer: &str, color: Option<u8>) {
+    if ctx.out.entities.len() < 3_000_000 {
+        ctx.out.entities.push(g);
+        ctx.out.entity_layers.push((layer.to_string(), color));
+    }
+}
+
+/// Convierte un registro en entidades, aplicando la transformación del bloque que lo contiene.
+fn convert(ctx: &mut Ctx, r: &Rec, xf: &Xf, parent_layer: Option<&str>, parent_color: Option<u8>, depth: usize) {
+    let raw_layer = r.get(8).unwrap_or("0").to_string();
+    let layer = match (raw_layer.as_str(), parent_layer) {
+        ("0", Some(pl)) => pl.to_string(),
+        _ => raw_layer,
+    };
+    let color = match r.get(62).and_then(|s| s.parse::<i32>().ok()) {
+        Some(0) => parent_color,
+        Some(c) if c > 0 && c < 256 => Some(c as u8),
+        _ => None,
+    };
+    let p3 = |cx: i32| P3::new(r.f(cx), r.f(cx + 10), r.f(cx + 20));
+    let poly = |ctx: &mut Ctx, pts: Vec<P2>, closed: bool, z: f64| {
+        let pts: Vec<P2> = pts.into_iter().map(|q| xf.p(q)).collect();
+        if pts.len() >= 2 {
+            emit(ctx, Geometry::Polyline { pts, closed, elevation: z * xf.sz + xf.oz }, &layer, color);
+        }
+    };
+    match r.kind.as_str() {
+        "LINE" => emit(ctx, Geometry::Line { a: xf.p3(p3(10)), b: xf.p3(p3(11)) }, &layer, color),
+        "POINT" => emit(ctx, Geometry::Point { p: xf.p3(p3(10)) }, &layer, color),
+        "CIRCLE" => {
+            let c = P2::new(r.f(10), r.f(20));
+            let rad = r.f(40);
+            if xf.uniform() {
+                emit(ctx, Geometry::Circle { c: xf.p(c), r: rad * xf.scale() }, &layer, color);
+            } else {
+                let mut pts = crate::cad::arc_points(c, rad, 0.0, std::f64::consts::TAU, 64);
+                pts.pop();
+                poly(ctx, pts, true, r.f(30));
+            }
+        }
+        "ARC" => {
+            let c = P2::new(r.f(10), r.f(20));
+            let (rad, a0, a1) = (r.f(40), r.f(50).to_radians(), r.f(51).to_radians());
+            if xf.uniform() {
+                emit(ctx, Geometry::Arc { c: xf.p(c), r: rad * xf.scale(), a0: a0 + xf.rot(), a1: a1 + xf.rot() }, &layer, color);
+            } else {
+                poly(ctx, crate::cad::arc_points(c, rad, a0, a1, 48), false, r.f(30));
+            }
+        }
+        "ELLIPSE" => {
+            let c = P2::new(r.f(10), r.f(20));
+            let m = P2::new(r.f(11), r.f(21));
+            let ratio = r.fo(40, 1.0);
+            let (t0, mut t1) = (r.f(41), r.fo(42, std::f64::consts::TAU));
+            if t1 <= t0 {
+                t1 += std::f64::consts::TAU;
+            }
+            let minor = m.perp().scale(ratio);
+            let n = 72;
+            let pts: Vec<P2> = (0..=n).map(|k| {
+                let t = t0 + (t1 - t0) * k as f64 / n as f64;
+                c.add(m.scale(t.cos())).add(minor.scale(t.sin()))
+            }).collect();
+            let closed = (t1 - t0 - std::f64::consts::TAU).abs() < 1e-6;
+            poly(ctx, pts, closed, r.f(30));
+        }
+        "TEXT" | "ATTRIB" | "ATTDEF" => {
+            if r.kind == "ATTDEF" || (r.kind == "ATTRIB" && r.i(70) & 1 == 1) {
+                return;
+            }
+            let al = r.i(72) != 0 || r.i(73) != 0;
+            let p = if al && r.get(11).is_some() { P2::new(r.f(11), r.f(21)) } else { P2::new(r.f(10), r.f(20)) };
+            let text = r.get(1).unwrap_or("").replace("%%c", "Ø").replace("%%C", "Ø").replace("%%d", "°").replace("%%D", "°").replace("%%p", "±");
+            if !text.trim().is_empty() {
+                let h = r.fo(40, 1.0).max(0.001) * xf.c.hypot(xf.d);
+                emit(ctx, Geometry::Text { p: xf.p(p), h, rot: r.f(50).to_radians() + xf.rot(), text }, &layer, color);
+            }
+        }
+        "MTEXT" => {
+            let mut t = String::new();
+            for p in r.pairs.iter().filter(|p| p.0 == 3) {
+                t += &p.1;
+            }
+            if let Some(last) = r.get(1) {
+                t += last;
+            }
+            let rot = if r.get(50).is_some() { r.f(50).to_radians() } else if r.get(11).is_some() { r.f(21).atan2(r.f(11)) } else { 0.0 };
+            let h = r.fo(40, 1.0).max(0.001);
+            let base = P2::new(r.f(10), r.f(20));
+            let down = P2::new(rot.sin(), -rot.cos());
+            for (i, line) in strip_mtext(&t).lines().enumerate().take(200) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let p = base.add(down.scale(h * (1.0 + 1.6 * i as f64)));
+                emit(ctx, Geometry::Text { p: xf.p(p), h: h * xf.c.hypot(xf.d), rot: rot + xf.rot(), text: line.to_string() }, &layer, color);
+            }
+        }
+        "LWPOLYLINE" => {
+            let flags = r.i(70);
+            let mut verts: Vec<(P2, f64)> = Vec::new();
+            for (c, v) in &r.pairs {
+                let val: f64 = v.trim().parse().unwrap_or(0.0);
+                match c {
+                    10 => verts.push((P2::new(val, 0.0), 0.0)),
+                    20 => {
+                        if let Some(l) = verts.last_mut() {
+                            l.0.y = val;
+                        }
+                    }
+                    42 => {
+                        if let Some(l) = verts.last_mut() {
+                            l.1 = val;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let closed = flags & 1 == 1;
+            let pts = expand_bulges(&verts, closed);
+            let closing_arc = closed && verts.last().map(|v| v.1.abs() > 1e-9).unwrap_or(false);
+            poly(ctx, pts, closed && !closing_arc, r.f(38));
+        }
+        "POLYLINE" => {
+            let flags = r.i(70);
+            if flags & 64 != 0 {
+                // malla poliface: vértices y caras
+                let vs: Vec<P3> = r.verts.iter().filter(|v| (pf(v, 70) as i64) & 64 != 0).map(|v| P3::new(pf(v, 10), pf(v, 20), pf(v, 30))).collect();
+                for f in r.verts.iter().filter(|v| (pf(v, 70) as i64) & 128 != 0 && (pf(v, 70) as i64) & 64 == 0) {
+                    let idx: Vec<usize> = [71, 72, 73, 74].iter().map(|c| pf(f, *c).abs() as usize).filter(|i| *i > 0 && *i <= vs.len()).collect();
+                    if idx.len() >= 3 {
+                        let q = [vs[idx[0] - 1], vs[idx[1] - 1], vs[idx[2] - 1], vs[*idx.get(3).unwrap_or(&idx[2]) - 1]];
+                        emit(ctx, Geometry::Face3d { pts: [xf.p3(q[0]), xf.p3(q[1]), xf.p3(q[2]), xf.p3(q[3])] }, &layer, color);
+                    }
+                }
+                return;
+            }
+            if flags & 16 != 0 {
+                *ctx.out.skipped.entry("POLYLINE (malla poligonal)".into()).or_insert(0) += 1;
+                return;
+            }
+            let vs: Vec<&Pairs> = r.verts.iter().filter(|v| (pf(v, 70) as i64) & 16 == 0).collect();
+            if flags & 8 != 0 {
+                let pts: Vec<P3> = vs.iter().map(|v| xf.p3(P3::new(pf(v, 10), pf(v, 20), pf(v, 30)))).collect();
+                if pts.len() >= 2 {
+                    emit(ctx, Geometry::Polyline3d { pts, closed: flags & 1 == 1 }, &layer, color);
+                }
+            } else {
+                let verts: Vec<(P2, f64)> = vs.iter().map(|v| (P2::new(pf(v, 10), pf(v, 20)), pf(v, 42))).collect();
+                let z = vs.first().map(|v| pf(v, 30)).unwrap_or(r.f(30));
+                let closed = flags & 1 == 1;
+                let pts = expand_bulges(&verts, closed);
+                let closing_arc = closed && verts.last().map(|v| v.1.abs() > 1e-9).unwrap_or(false);
+                poly(ctx, pts, closed && !closing_arc, z);
+            }
+        }
+        "SPLINE" => {
+            let fit: Vec<P3> = collect_pts(&r.pairs, 11);
+            let ctrl: Vec<P3> = collect_pts(&r.pairs, 10);
+            let knots: Vec<f64> = r.pairs.iter().filter(|p| p.0 == 40).filter_map(|p| p.1.trim().parse().ok()).collect();
+            let deg = r.i(71).max(1) as usize;
+            let pts = if !ctrl.is_empty() && knots.len() >= ctrl.len() + deg + 1 { bspline(&ctrl, &knots, deg, (ctrl.len() * 8).clamp(16, 400)) } else { fit };
+            let pts3: Vec<P3> = pts.iter().map(|q| xf.p3(*q)).collect();
+            if pts3.len() >= 2 {
+                let flat = pts3.iter().all(|q| (q.z - pts3[0].z).abs() < 1e-9);
+                if flat {
+                    emit(ctx, Geometry::Polyline { pts: pts3.iter().map(|q| q.xy()).collect(), closed: r.i(70) & 1 == 1, elevation: pts3[0].z }, &layer, color);
+                } else {
+                    emit(ctx, Geometry::Polyline3d { pts: pts3, closed: r.i(70) & 1 == 1 }, &layer, color);
+                }
+            }
+        }
+        "3DFACE" | "SOLID" | "TRACE" => {
+            let q = [p3(10), p3(11), p3(12), if r.get(13).is_some() { p3(13) } else { p3(12) }];
+            if r.kind == "3DFACE" {
+                emit(ctx, Geometry::Face3d { pts: [xf.p3(q[0]), xf.p3(q[1]), xf.p3(q[2]), xf.p3(q[3])] }, &layer, color);
+            } else {
+                // SOLID usa el orden 1-2-4-3
+                poly(ctx, vec![q[0].xy(), q[1].xy(), q[3].xy(), q[2].xy()], true, q[0].z);
+            }
+        }
+        "INSERT" | "DIMENSION" => {
+            let name = r.get(2).unwrap_or("").to_string();
+            let Some(blk) = ctx.blocks.get(&name) else {
+                if r.kind == "INSERT" {
+                    *ctx.out.skipped.entry("INSERT sin bloque".into()).or_insert(0) += 1;
+                }
+                return;
+            };
+            if depth > 16 {
+                return;
+            }
+            let (cols, rows) = (r.i(70).max(1), r.i(71).max(1));
+            let (dc, dr) = (r.f(44), r.f(45));
+            for ci in 0..cols.min(100) {
+                for ri in 0..rows.min(100) {
+                    let local = if r.kind == "DIMENSION" {
+                        Xf::id()
+                    } else {
+                        let rot = r.f(50).to_radians();
+                        let off = P2::new(dc * ci as f64, dr * ri as f64).rotate(rot);
+                        let ins = P3::new(r.f(10) + off.x, r.f(20) + off.y, r.f(30));
+                        Xf::insert(ins, blk.base, r.fo(41, 1.0), r.fo(42, 1.0), r.fo(43, 1.0), rot)
+                    };
+                    let total = local.then_parent(xf);
+                    ctx.out.blocks_expanded += 1;
+                    let recs = &blk.recs;
+                    for sub in recs {
+                        convert(ctx, sub, &total, Some(&layer), color.or(parent_color), depth + 1);
+                    }
+                }
+            }
+            for a in &r.attribs {
+                let ar = Rec { kind: "ATTRIB".into(), pairs: a.clone(), ..Default::default() };
+                convert(ctx, &ar, xf, Some(&layer), color, depth + 1);
+            }
+        }
+        "ACAD_PROXY_ENTITY" => ctx.out.proxies += 1,
+        "SEQEND" | "VERTEX" | "VIEWPORT" | "ENDBLK" => {}
+        other => {
+            if other.starts_with("AECC_") || other.starts_with("AEC_") {
+                ctx.out.proxies += 1;
+            } else {
+                *ctx.out.skipped.entry(other.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
+fn collect_pts(pairs: &Pairs, base: i32) -> Vec<P3> {
+    let mut out: Vec<P3> = Vec::new();
+    for (c, v) in pairs {
+        let val: f64 = v.trim().parse().unwrap_or(0.0);
+        if *c == base {
+            out.push(P3::new(val, 0.0, 0.0));
+        } else if *c == base + 10 {
+            if let Some(l) = out.last_mut() {
+                l.y = val;
+            }
+        } else if *c == base + 20 {
+            if let Some(l) = out.last_mut() {
+                l.z = val;
+            }
+        }
+    }
+    out
+}
+
+fn expand_bulges(verts: &[(P2, f64)], closed: bool) -> Vec<P2> {
+    let mut pts = Vec::new();
+    if verts.is_empty() {
+        return pts;
+    }
+    pts.push(verts[0].0);
+    let n = verts.len();
+    let segs = if closed { n } else { n - 1 };
+    for i in 0..segs {
+        let (p1, b) = verts[i];
+        let p2 = verts[(i + 1) % n].0;
+        // el tramo de cierre recto no repite el primer vértice (la polilínea ya es cerrada)
+        if closed && i == n - 1 && b.abs() < 1e-9 {
+            break;
+        }
+        pts.extend(bulge_points(p1, p2, b));
+    }
+    pts
+}
+
+/// Lee un DXF ASCII (R12 a 2018+), incluidos bloques, atributos, polilíneas con arcos, splines y mallas.
 pub fn read_dxf(bytes: &[u8]) -> Result<DxfImport, String> {
     let text = from_bytes(bytes);
     if text.starts_with("AutoCAD Binary DXF") {
         return Err("DXF binario no soportado; guárdelo como DXF ASCII".into());
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut pairs: Vec<(i32, String)> = Vec::with_capacity(lines.len() / 2);
+    let mut pairs: Pairs = Vec::with_capacity(lines.len() / 2);
     let mut i = 0;
     while i + 1 < lines.len() {
         let code = lines[i].trim().parse::<i32>().map_err(|_| format!("código de grupo inválido en la línea {}", i + 1))?;
         pairs.push((code, lines[i + 1].trim_end_matches('\r').to_string()));
         i += 2;
     }
+    // 1) agrupar en registros por sección
     let mut out = DxfImport::default();
+    let mut blocks: HashMap<String, Block> = HashMap::new();
+    let mut entities: Vec<Rec> = Vec::new();
     let mut section = String::new();
+    let mut cur_block: Option<(String, Block)> = None;
     let mut k = 0;
     let n = pairs.len();
-    let fnum = |s: &str| s.trim().parse::<f64>().unwrap_or(0.0);
     while k < n {
-        let (c, v) = (&pairs[k].0, pairs[k].1.trim().to_string());
-        if *c == 0 && v == "SECTION" {
-            if k + 1 < n && pairs[k + 1].0 == 2 {
-                section = pairs[k + 1].1.trim().to_string();
-            }
-            k += 2;
-            continue;
-        }
-        if *c == 0 && v == "ENDSEC" {
-            section.clear();
+        if pairs[k].0 != 0 {
             k += 1;
             continue;
         }
-        if *c != 0 {
-            k += 1;
-            continue;
-        }
-        // registro: desde k hasta el siguiente código 0
+        let kind = pairs[k].1.trim().to_string();
         let mut end = k + 1;
         while end < n && pairs[end].0 != 0 {
             end += 1;
         }
-        let rec = &pairs[k + 1..end];
-        let get = |code: i32| rec.iter().find(|p| p.0 == code).map(|p| p.1.trim().to_string());
-        let getf = |code: i32| get(code).map(|s| fnum(&s)).unwrap_or(0.0);
-        let layer = get(8).unwrap_or_else(|| "0".into());
-        let color = get(62).and_then(|s| s.trim().parse::<i32>().ok()).filter(|c| *c > 0 && *c < 256).map(|c| c as u8);
-        if section == "TABLES" && v == "LAYER" {
-            if let Some(name) = get(2) {
-                let col = get(62).and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(7);
-                let mut l = Layer::new(&name, col.unsigned_abs().clamp(1, 255) as u8);
-                l.on = col >= 0;
-                l.frozen = get(70).map(|s| fnum(&s) as i32 & 1 == 1).unwrap_or(false);
-                out.layers.push(l);
-            }
-            k = end;
-            continue;
-        }
-        if section != "ENTITIES" {
-            k = end;
-            continue;
-        }
-        let mut push = |g: Geometry| {
-            out.entities.push(g);
-            out.entity_layers.push((layer.clone(), color));
-        };
-        match v.as_str() {
-            "LINE" => push(Geometry::Line { a: P3::new(getf(10), getf(20), getf(30)), b: P3::new(getf(11), getf(21), getf(31)) }),
-            "POINT" => push(Geometry::Point { p: P3::new(getf(10), getf(20), getf(30)) }),
-            "CIRCLE" => push(Geometry::Circle { c: P2::new(getf(10), getf(20)), r: getf(40) }),
-            "ARC" => push(Geometry::Arc { c: P2::new(getf(10), getf(20)), r: getf(40), a0: getf(50).to_radians(), a1: getf(51).to_radians() }),
-            "TEXT" => {
-                let al = get(72).map(|s| fnum(&s) as i32).unwrap_or(0);
-                let p = if al != 0 && get(11).is_some() { P2::new(getf(11), getf(21)) } else { P2::new(getf(10), getf(20)) };
-                push(Geometry::Text { p, h: getf(40).max(0.01), rot: getf(50).to_radians(), text: get(1).unwrap_or_default() })
-            }
-            "MTEXT" => {
-                let mut t = String::new();
-                for p in rec.iter().filter(|p| p.0 == 3 || p.0 == 1) {
-                    t += &p.1;
-                }
-                let rot = if get(50).is_some() { getf(50).to_radians() } else { getf(21).atan2(getf(11)) };
-                let s = strip_mtext(&t);
-                let first = s.lines().next().unwrap_or("").to_string();
-                push(Geometry::Text { p: P2::new(getf(10), getf(20)), h: getf(40).max(0.01), rot, text: first })
-            }
-            "LWPOLYLINE" => {
-                let xs: Vec<f64> = rec.iter().filter(|p| p.0 == 10).map(|p| fnum(&p.1)).collect();
-                let ys: Vec<f64> = rec.iter().filter(|p| p.0 == 20).map(|p| fnum(&p.1)).collect();
-                let flags = get(70).map(|s| fnum(&s) as i32).unwrap_or(0);
-                let pts: Vec<P2> = xs.iter().zip(ys.iter()).map(|(x, y)| P2::new(*x, *y)).collect();
-                push(Geometry::Polyline { pts, closed: flags & 1 == 1, elevation: getf(38) })
-            }
-            "3DFACE" => push(Geometry::Face3d {
-                pts: [
-                    P3::new(getf(10), getf(20), getf(30)),
-                    P3::new(getf(11), getf(21), getf(31)),
-                    P3::new(getf(12), getf(22), getf(32)),
-                    P3::new(getf(13), getf(23), getf(33)),
-                ],
-            }),
-            "POLYLINE" => {
-                let flags = get(70).map(|s| fnum(&s) as i32).unwrap_or(0);
-                let elev = getf(30);
-                let mut verts = Vec::new();
-                let mut j = end;
-                while j < n {
-                    if pairs[j].0 == 0 && pairs[j].1.trim() == "VERTEX" {
-                        let mut e2 = j + 1;
-                        while e2 < n && pairs[e2].0 != 0 {
-                            e2 += 1;
-                        }
-                        let vr = &pairs[j + 1..e2];
-                        let vg = |code: i32| vr.iter().find(|p| p.0 == code).map(|p| fnum(&p.1)).unwrap_or(0.0);
-                        let vflags = vr.iter().find(|p| p.0 == 70).map(|p| fnum(&p.1) as i32).unwrap_or(0);
-                        if vflags & 128 == 0 || vflags & 64 != 0 {
-                            verts.push(P3::new(vg(10), vg(20), vg(30)));
-                        }
-                        j = e2;
-                    } else if pairs[j].0 == 0 && pairs[j].1.trim() == "SEQEND" {
-                        j += 1;
-                        while j < n && pairs[j].0 != 0 {
-                            j += 1;
-                        }
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-                if flags & 64 != 0 || flags & 16 != 0 {
-                    *out.skipped.entry("POLYLINE (malla)".into()).or_insert(0) += 1;
-                } else if flags & 8 != 0 {
-                    push(Geometry::Polyline3d { pts: verts, closed: flags & 1 == 1 });
-                } else {
-                    push(Geometry::Polyline { pts: verts.iter().map(|p| p.xy()).collect(), closed: flags & 1 == 1, elevation: if verts.is_empty() { elev } else { verts[0].z.max(elev) } });
-                }
-                k = j;
+        let body: Pairs = pairs[k + 1..end].to_vec();
+        k = end;
+        match kind.as_str() {
+            "SECTION" => {
+                section = body.iter().find(|p| p.0 == 2).map(|p| p.1.trim().to_string()).unwrap_or_default();
                 continue;
             }
-            "SEQEND" | "VERTEX" => {}
-            other => {
-                *out.skipped.entry(other.to_string()).or_insert(0) += 1;
+            "ENDSEC" => {
+                section.clear();
+                continue;
             }
+            "EOF" => break,
+            _ => {}
         }
-        k = end;
+        if section == "TABLES" && kind == "LAYER" {
+            let rec = Rec { kind: kind.clone(), pairs: body, ..Default::default() };
+            if let Some(name) = rec.get(2) {
+                let col = rec.i(62);
+                let mut l = Layer::new(name, (col.unsigned_abs() as u8).clamp(1, 255));
+                l.on = col >= 0;
+                l.frozen = rec.i(70) & 1 == 1;
+                out.layers.push(l);
+            }
+            continue;
+        }
+        if section != "ENTITIES" && section != "BLOCKS" {
+            continue;
+        }
+        if section == "BLOCKS" && kind == "BLOCK" {
+            let rec = Rec { kind: kind.clone(), pairs: body, ..Default::default() };
+            let name = rec.get(2).unwrap_or("").to_string();
+            cur_block = Some((name, Block { base: P3::new(rec.f(10), rec.f(20), rec.f(30)), recs: vec![] }));
+            continue;
+        }
+        if section == "BLOCKS" && kind == "ENDBLK" {
+            if let Some((name, b)) = cur_block.take() {
+                blocks.insert(name, b);
+            }
+            continue;
+        }
+        let rec = Rec { kind: kind.clone(), pairs: body, ..Default::default() };
+        let target: &mut Vec<Rec> = match (&mut cur_block, section.as_str()) {
+            (Some((_, b)), "BLOCKS") => &mut b.recs,
+            (_, "ENTITIES") => &mut entities,
+            _ => continue,
+        };
+        match kind.as_str() {
+            "VERTEX" => {
+                if let Some(last) = target.last_mut() {
+                    if last.kind == "POLYLINE" {
+                        last.verts.push(rec.pairs);
+                    }
+                }
+            }
+            "ATTRIB" => {
+                if let Some(last) = target.last_mut() {
+                    if last.kind == "INSERT" {
+                        last.attribs.push(rec.pairs);
+                    }
+                }
+            }
+            "SEQEND" => {}
+            _ => target.push(rec),
+        }
+    }
+    // 2) convertir las entidades del espacio modelo (las de espacio papel, código 67 = 1, se omiten)
+    let mut ctx = Ctx { blocks: &blocks, out: &mut out };
+    for r in &entities {
+        if r.i(67) == 1 {
+            continue;
+        }
+        convert(&mut ctx, r, &Xf::id(), None, None, 0);
     }
     Ok(out)
 }
@@ -546,12 +925,42 @@ mod tests {
     }
 
     #[test]
+    fn blocks_bulges_and_paper_space() {
+        let s = "0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n8\n0\n2\nPOZO\n70\n0\n10\n0\n20\n0\n30\n0\n0\nCIRCLE\n8\n0\n10\n0\n20\n0\n40\n1.0\n0\nLINE\n8\nFIJA\n10\n0\n20\n0\n11\n2\n21\n0\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nINSERT\n8\nREDES\n2\nPOZO\n10\n100\n20\n50\n41\n2\n42\n2\n50\n90\n0\nLWPOLYLINE\n8\nA\n90\n2\n70\n0\n10\n0\n20\n0\n42\n1.0\n10\n2\n20\n0\n0\nLINE\n8\nPAPEL\n67\n1\n10\n0\n20\n0\n11\n1\n21\n1\n0\nENDSEC\n0\nEOF\n";
+        let imp = read_dxf(s.as_bytes()).unwrap();
+        // círculo y línea del bloque + polilínea; la línea de papel se omite
+        assert_eq!(imp.entities.len(), 3, "{:?}", imp.entities);
+        match &imp.entities[0] {
+            Geometry::Circle { c, r } => {
+                assert!((c.x - 100.0).abs() < 1e-9 && (c.y - 50.0).abs() < 1e-9 && (r - 2.0).abs() < 1e-9);
+            }
+            g => panic!("{:?}", g),
+        }
+        assert_eq!(imp.entity_layers[0].0, "REDES"); // capa 0 hereda la del INSERT
+        assert_eq!(imp.entity_layers[1].0, "FIJA");
+        match &imp.entities[1] {
+            Geometry::Line { b, .. } => assert!((b.x - 100.0).abs() < 1e-9 && (b.y - 54.0).abs() < 1e-9, "{:?}", b), // rotado 90° y escalado ×2
+            g => panic!("{:?}", g),
+        }
+        match &imp.entities[2] {
+            Geometry::Polyline { pts, .. } => {
+                // semicírculo de radio 1: el punto medio llega a y = -1 (bulge 1 = 180° antihorario)
+                assert!(pts.len() > 5);
+                let miny = pts.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+                assert!((miny + 1.0).abs() < 0.02, "{}", miny);
+            }
+            g => panic!("{:?}", g),
+        }
+    }
+
+    #[test]
     fn reads_lwpolyline_and_mtext() {
         let s = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nA\n90\n2\n70\n0\n10\n1.0\n20\n2.0\n10\n3.0\n20\n4.0\n0\nMTEXT\n8\nB\n10\n0\n20\n0\n40\n1.5\n1\n{\\fArial|b0;Hola}\\PMundo\n0\nENDSEC\n0\nEOF\n";
         let imp = read_dxf(s.as_bytes()).unwrap();
-        assert_eq!(imp.entities.len(), 2);
-        match &imp.entities[1] {
-            Geometry::Text { text, .. } => assert_eq!(text, "Hola"),
+        // el MTEXT de dos párrafos da un texto por línea
+        assert_eq!(imp.entities.len(), 3);
+        match (&imp.entities[1], &imp.entities[2]) {
+            (Geometry::Text { text: a, .. }, Geometry::Text { text: b, .. }) => assert_eq!((a.as_str(), b.as_str()), ("Hola", "Mundo")),
             g => panic!("{:?}", g),
         }
     }

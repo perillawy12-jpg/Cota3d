@@ -63,8 +63,9 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                 title: "Importar",
                 cols: vec![
                     Large(I::ImportPoints, "Puntos desde archivo", "IMPORTARPUNTOS"),
-                    Large(I::LandXml, "LandXML", "IMPORTARLANDXML"),
+                    Large(I::Dwg, "Dibujo DWG", "ABRIRDWG"),
                     Large(I::Dxf, "Dibujo DXF", "IMPORTARDXF"),
+                    Large(I::LandXml, "LandXML", "IMPORTARLANDXML"),
                 ],
             },
             Panel { title: "Datos de superficie", cols: vec![Stack(vec![(I::Breakline, "Línea de quiebre", "QUIEBRE"), (I::Boundary, "Contorno", "CONTORNO"), (I::Points, "Desde entidades", "DESDEDXF")])] },
@@ -118,7 +119,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
             Panel { title: "Trazar", cols: vec![Large(I::Plot, "Presentaciones y PDF", "PLANO")] },
             Panel {
                 title: "Exportar",
-                cols: vec![Large(I::Dxf, "DXF", "EXPORTARDXF"), Large(I::LandXml, "LandXML", "EXPORTARLANDXML"), Large(I::Csv, "Puntos CSV", "EXPORTARPUNTOS")],
+                cols: vec![Large(I::Dwg, "DWG", "GUARDARDWG"), Large(I::Dxf, "DXF", "EXPORTARDXF"), Large(I::LandXml, "LandXML", "EXPORTARLANDXML"), Large(I::Csv, "Puntos CSV", "EXPORTARPUNTOS")],
             },
             Panel { title: "Informes", cols: vec![Large(I::Quantities, "Cantidades", "CANTIDADES"), Stack(vec![(I::Report, "Tabla de curvas", "TABLACURVAS"), (I::Report, "Tabla de PVI", "TABLAPVI"), (I::Report, "Informe de redes", "INFORMERED")])] },
         ],
@@ -179,6 +180,8 @@ pub fn title_row(app: &mut App, ui: &mut egui::Ui) {
                 (Icon::Save, "Guardar", "GUARDAR"),
                 (Icon::Save, "Guardar como…", "GUARDARCOMO"),
                 (Icon::ImportPoints, "Importar puntos…", "IMPORTARPUNTOS"),
+                (Icon::Dwg, "Abrir DWG…", "ABRIRDWG"),
+                (Icon::Dwg, "Guardar como DWG…", "GUARDARDWG"),
                 (Icon::Dxf, "Importar DXF…", "IMPORTARDXF"),
                 (Icon::LandXml, "Importar LandXML…", "IMPORTARLANDXML"),
                 (Icon::Dxf, "Exportar DXF…", "EXPORTARDXF"),

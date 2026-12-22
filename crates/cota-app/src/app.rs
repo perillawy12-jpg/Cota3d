@@ -161,6 +161,9 @@ pub struct App {
     pub show_cmdline: bool,
     pub hovered: Option<ObjRef>,
     pub cmd_history: Vec<String>,
+    pub job_rx: Option<std::sync::mpsc::Receiver<crate::dwg::Job>>,
+    pub job_label: String,
+    pub dwg_version: String,
     pub hist_idx: Option<usize>,
 }
 
@@ -208,6 +211,9 @@ impl App {
             show_cmdline: true,
             hovered: None,
             cmd_history: vec![],
+            job_rx: None,
+            job_label: String::new(),
+            dwg_version: "2018".into(),
             hist_idx: None,
         };
         a.info("Bienvenido a Cota 3D. Escriba AYUDA para ver los comandos, o use la cinta de opciones.");
@@ -279,6 +285,10 @@ impl App {
     }
     pub fn open_path(&mut self, p: PathBuf) {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext == "dwg" {
+            self.start_open_dwg(p);
+            return;
+        }
         match std::fs::read(&p) {
             Ok(bytes) => {
                 let r = match ext.as_str() {
@@ -341,8 +351,9 @@ impl App {
     }
     pub fn open_dialog(&mut self) {
         if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Todos los compatibles", &["cota", "dxf", "xml", "csv", "txt"])
+            .add_filter("Todos los compatibles", &["cota", "dwg", "dxf", "xml", "csv", "txt"])
             .add_filter("Proyecto Cota 3D", &["cota"])
+            .add_filter("Dibujo DWG", &["dwg"])
             .add_filter("Dibujo DXF", &["dxf"])
             .add_filter("LandXML", &["xml"])
             .add_filter("Puntos", &["csv", "txt"])
@@ -356,6 +367,94 @@ impl App {
             match std::fs::write(&p, bytes) {
                 Ok(_) => self.info(format!("Exportado {}", p.display())),
                 Err(e) => self.error(format!("No se pudo escribir: {e}")),
+            }
+        }
+    }
+
+    // ---------- DWG (en segundo plano) ----------
+    pub fn start_open_dwg(&mut self, path: PathBuf) {
+        if self.job_rx.is_some() {
+            self.warn("Ya hay una conversión DWG en curso");
+            return;
+        }
+        let Some(conv) = crate::dwg::detect().into_iter().next() else {
+            self.error("No hay un convertidor DWG instalado.");
+            self.dialogs.report = Some(("Compatibilidad con DWG".into(), crate::dwg::HOW_TO.into()));
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let label = conv.label();
+        self.job_label = format!("Abriendo {} con {}…", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), label);
+        self.info(self.job_label.clone());
+        std::thread::spawn(move || {
+            let result = crate::dwg::dwg_to_dxf(&conv, &path);
+            let _ = tx.send(crate::dwg::Job::Opened { path, conv: label, result });
+        });
+        self.job_rx = Some(rx);
+    }
+
+    pub fn start_save_dwg(&mut self, version: Option<String>) {
+        if self.job_rx.is_some() {
+            self.warn("Ya hay una conversión DWG en curso");
+            return;
+        }
+        let Some(conv) = crate::dwg::detect().into_iter().next() else {
+            self.error("No hay un convertidor DWG instalado.");
+            self.dialogs.report = Some(("Compatibilidad con DWG".into(), crate::dwg::HOW_TO.into()));
+            return;
+        };
+        let version = version.filter(|v| crate::dwg::VERSIONS.contains(&v.as_str())).unwrap_or_else(|| self.dwg_version.clone());
+        let Some(mut dest) = rfd::FileDialog::new().add_filter(&format!("Dibujo DWG {}", version), &["dwg"]).set_file_name(format!("{}.dwg", self.doc.name)).save_file() else { return };
+        if dest.extension().is_none() {
+            dest.set_extension("dwg");
+        }
+        let dxf = self.doc.export_dxf(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let label = conv.label();
+        self.job_label = format!("Guardando DWG {} con {}…", version, label);
+        self.info(self.job_label.clone());
+        std::thread::spawn(move || {
+            let result = crate::dwg::dxf_to_dwg(&conv, &dxf, &dest, &version);
+            let _ = tx.send(crate::dwg::Job::Saved { path: dest, conv: label, result });
+        });
+        self.job_rx = Some(rx);
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.job_rx else { return };
+        match rx.try_recv() {
+            Ok(job) => {
+                self.job_rx = None;
+                match job {
+                    crate::dwg::Job::Opened { path, conv, result } => match result {
+                        Ok(bytes) => {
+                            self.checkpoint();
+                            match self.doc.import_dxf(&bytes) {
+                                Ok(m) => {
+                                    self.info(format!("{} — {} (convertido con {})", path.display(), m, conv));
+                                    if self.path.is_none() && self.doc.points.is_empty() && self.doc.surfaces.is_empty() {
+                                        if let Some(stem) = path.file_stem() {
+                                            self.doc.name = stem.to_string_lossy().to_string();
+                                        }
+                                    }
+                                }
+                                Err(e) => self.error(e),
+                            }
+                            self.changed();
+                            self.zoom_extents();
+                        }
+                        Err(e) => self.error(format!("No se pudo abrir el DWG: {e}")),
+                    },
+                    crate::dwg::Job::Saved { path, conv, result } => match result {
+                        Ok(()) => self.info(format!("DWG guardado en {} (con {})", path.display(), conv)),
+                        Err(e) => self.error(format!("No se pudo guardar el DWG: {e}")),
+                    },
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.job_rx = None;
+                self.error("La conversión DWG terminó inesperadamente");
             }
         }
     }
@@ -1055,6 +1154,7 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
         self.shortcuts(&ctx);
         self.capture_typing(&ctx);
+        self.poll_jobs(&ctx);
         egui::Panel::top("titlebar").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| crate::ribbon::title_row(self, ui));
         egui::Panel::top("ribbon").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 0 })).show(ui, |ui| crate::ribbon::show(self, ui));
         egui::Panel::bottom("status").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.status_bar(ui));
@@ -1068,6 +1168,16 @@ impl eframe::App for App {
             egui::Panel::right("props").resizable(true).default_size(300.0).frame(egui::Frame::default().fill(theme::PANEL).inner_margin(egui::Margin::same(6))).show(ui, |ui| crate::dialogs::properties(self, ui));
         }
         egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::BG_CANVAS)).show(ui, |ui| crate::canvas::show(self, ui));
+        if self.job_rx.is_some() {
+            egui::Area::new(egui::Id::unique("job_busy")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 170.0)).show(&ctx, |ui| {
+                egui::Frame::popup(ui.style()).fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(18.0));
+                        ui.label(RichText::new(&self.job_label).size(13.5));
+                    });
+                });
+            });
+        }
         crate::dialogs::show_all(self, &ctx);
         crate::view3d::show(self, &ctx);
     }

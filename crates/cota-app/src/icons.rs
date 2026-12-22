@@ -68,6 +68,7 @@ pub enum Icon {
     View3d,
     Grid,
     Dxf,
+    Dwg,
     LandXml,
     Csv,
     Settings,
@@ -418,9 +419,13 @@ pub fn paint(p: &Painter, r: Rect, ic: Icon) {
                 p.line_segment([pt(0.1, v), pt(0.9, v)], thin(GREY));
             }
         }
-        Icon::Dxf | Icon::LandXml => {
+        Icon::Dxf | Icon::LandXml | Icon::Dwg => {
             poly_fill(p, &pt, &[(0.18, 0.06), (0.64, 0.06), (0.84, 0.26), (0.84, 0.94), (0.18, 0.94)], WHITE);
-            let (t, c) = if ic == Icon::Dxf { ("DXF", RED) } else { ("XML", BLUE) };
+            let (t, c) = match ic {
+                Icon::Dxf => ("DXF", RED),
+                Icon::Dwg => ("DWG", DGREEN),
+                _ => ("XML", BLUE),
+            };
             rect(p, &pt, 0.06, 0.48, 0.80, 0.80, c, Stroke::NONE);
             p.text(pt(0.43, 0.64), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(side * 0.28), WHITE);
         }

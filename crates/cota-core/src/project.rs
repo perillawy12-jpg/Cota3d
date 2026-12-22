@@ -1239,6 +1239,12 @@ impl Project {
             self.entities.push(Entity { id, layer, color, geom: g });
         }
         let mut msg = format!("Se importaron {} entidades", n);
+        if imp.blocks_expanded > 0 {
+            msg += &format!(" ({} inserciones de bloque expandidas)", imp.blocks_expanded);
+        }
+        if imp.proxies > 0 {
+            msg += &format!(". {} objetos de Civil 3D (superficies, alineamientos…) no traen geometría legible: expórtelos desde Civil 3D a LandXML, o use EXPORTTOAUTOCAD antes de abrir el DWG", imp.proxies);
+        }
         if !imp.skipped.is_empty() {
             let s: Vec<String> = imp.skipped.iter().map(|(k, v)| format!("{} ×{}", k, v)).collect();
             msg += &format!(" (omitidas: {})", s.join(", "));

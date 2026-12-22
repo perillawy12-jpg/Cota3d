@@ -12,10 +12,11 @@ No contiene código, plantillas, íconos ni textos de Autodesk.
 - **Redes**: alcantarillado sanitario o pluvial (pozos, sumideros, descargas), cotas de tapa desde la superficie, bateas automáticas, reglas RAS 0330 editables, Manning (Q lleno, y/D, velocidad), dimensionamiento de diámetros comerciales, método racional, Kirpich y FAA; acueducto a presión con accesorios, Hazen-Williams, presiones y chequeo de cobertura; perfil de redes; interferencias.
 - **CAD**: línea, polilínea, círculo, arco, punto, texto, cota; mover, copiar, rotar, escalar, simetría, borrar; capas con colores ACI; referencias a objetos (F3), ortogonal (F8), deshacer/rehacer, línea de comandos al estilo AutoCAD en español e inglés.
 - **Planos**: presentaciones A0–A4, Carta y Pliego con cajetín, escala, norte, barra de escala y ventanas adicionales; exportación a PDF vectorial.
+- **DWG**: abrir y guardar DWG (versiones 2000 a 2018) a través del motor de AutoCAD/Civil 3D instalado (`accoreconsole.exe`), del ODA File Converter gratuito o de LibreDWG. Los bloques, atributos, cotas, arcos de polilínea, splines y mallas se leen completos; los objetos propios de Civil 3D (superficies, alineamientos) llegan como proxies: tráigalos por LandXML. Por lotes: `Cota3D --dwg-a-cota plano.dwg plano.cota` y `Cota3D --cota-a-dwg proyecto.cota plano.dwg 2018`.
 - **Intercambio**: DXF (lectura R12–2018+, escritura R12 que abre cualquier AutoCAD/Civil 3D), LandXML 1.2 (puntos, superficies, alineamientos, perfiles y redes, útil para las réplicas de SewerGEMS y WaterGEMS), proyecto propio `.cota`.
 - **Visor 3D** orbitable con exageración vertical.
 
-Lo que no hace y por qué está en `replica/features.csv` (por ejemplo, DWG nativo, que es un formato cerrado; use DXF).
+Lo que no hace y por qué está en `replica/features.csv`.
 
 ## Uso rápido
 

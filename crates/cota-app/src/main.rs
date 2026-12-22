@@ -5,14 +5,81 @@ mod app;
 mod canvas;
 mod commands;
 mod dialogs;
+mod dwg;
 mod icons;
 mod paper;
 mod ribbon;
 mod theme;
 mod view3d;
 
+/// Modos por línea de comandos (sin ventana) para conversiones por lotes:
+///   Cota3D --dwg-a-cota entrada.dwg salida.cota
+///   Cota3D --cota-a-dwg entrada.cota salida.dwg [2018|2013|2010|2007|2004|2000]
+fn batch(args: &[String]) -> Option<i32> {
+    let mode = args.get(1)?.as_str();
+    if mode != "--dwg-a-cota" && mode != "--cota-a-dwg" {
+        return None;
+    }
+    let (Some(inp), Some(out)) = (args.get(2), args.get(3)) else {
+        eprintln!("uso: Cota3D {} <entrada> <salida>", mode);
+        return Some(2);
+    };
+    let Some(conv) = dwg::detect().into_iter().next() else {
+        eprintln!("{}", dwg::HOW_TO);
+        return Some(3);
+    };
+    let log = |m: String| {
+        eprintln!("{}", m);
+        let _ = std::fs::write(format!("{}.log", out), m);
+    };
+    if mode == "--dwg-a-cota" {
+        match dwg::dwg_to_dxf(&conv, std::path::Path::new(inp)) {
+            Ok(bytes) => {
+                let mut p = cota_core::Project::new(std::path::Path::new(inp).file_stem().map(|s| s.to_string_lossy().to_string()).as_deref().unwrap_or("DWG"));
+                match p.import_dxf(&bytes) {
+                    Ok(m) => {
+                        let _ = std::fs::write(out, p.to_json());
+                        log(format!("OK ({}): {}", conv.label(), m));
+                        Some(0)
+                    }
+                    Err(e) => {
+                        log(format!("ERROR: {e}"));
+                        Some(1)
+                    }
+                }
+            }
+            Err(e) => {
+                log(format!("ERROR: {e}"));
+                Some(1)
+            }
+        }
+    } else {
+        let p = match std::fs::read_to_string(inp).map_err(|e| e.to_string()).and_then(|s| cota_core::Project::from_json(&s)) {
+            Ok(p) => p,
+            Err(e) => {
+                log(format!("ERROR: {e}"));
+                return Some(1);
+            }
+        };
+        let ver = args.get(4).cloned().unwrap_or_else(|| "2018".into());
+        match dwg::dxf_to_dwg(&conv, &p.export_dxf(true), std::path::Path::new(out), &ver) {
+            Ok(()) => {
+                log(format!("OK ({}): DWG {} escrito", conv.label(), ver));
+                Some(0)
+            }
+            Err(e) => {
+                log(format!("ERROR: {e}"));
+                Some(1)
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = batch(&args) {
+        std::process::exit(code);
+    }
     let open = args.get(1).cloned();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

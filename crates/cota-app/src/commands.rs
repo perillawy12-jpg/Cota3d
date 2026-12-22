@@ -54,6 +54,8 @@ Redes
 
 Planos y archivos
   PLANO / LAYOUT                    Presentaciones y PDF
+  ABRIRDWG, GUARDARDWG [versión]    Abrir y guardar DWG (usa AutoCAD/Civil 3D, ODA o LibreDWG)
+  CONVERTIDORDWG                    Ver qué convertidor DWG se usa
   EXPORTARDXF, EXPORTARLANDXML, EXPORTARPDF
   GUARDAR / SAVE, ABRIR / OPEN, NUEVO / NEW
   CANTIDADES                        Informe de cantidades
@@ -111,6 +113,9 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("HIDROLOGIA", "HYDROLOGY", "Método racional"),
     ("CANTIDADES", "QUANTITIES", "Informe de cantidades"),
     ("PLANO", "LAYOUT, PDF", "Presentaciones y PDF"),
+    ("ABRIRDWG", "IMPORTARDWG, DWGIN", "Abrir un dibujo DWG"),
+    ("GUARDARDWG", "EXPORTARDWG, DWGOUT", "Guardar como DWG: GUARDARDWG [2018|2013|2010|2007|2004|2000]"),
+    ("CONVERTIDORDWG", "DWGCONVERTER", "Ver el convertidor DWG en uso"),
     ("EXPORTARDXF", "DXFOUT", "Exportar DXF"),
     ("EXPORTARLANDXML", "LANDXMLOUT", "Exportar LandXML"),
     ("EXPORTARPUNTOS", "EXPORTPOINTS", "Exportar puntos CSV"),
@@ -133,7 +138,7 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
 
 /// Comandos que reciben argumentos en la misma línea: en ellos el espacio no ejecuta.
 pub fn takes_args(word: &str) -> bool {
-    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z")
+    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z" | "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT")
 }
 
 /// Sugerencias para lo escrito (por nombre o alias).
@@ -420,6 +425,28 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
         "REJILLA" | "GRID" => app.grid = !app.grid,
         "CONFIG" | "OPCIONES" | "SETTINGS" => app.dialogs.settings = true,
         "DESDEDXF" => app.dialogs.dxf_to_surface = true,
+        "ABRIRDWG" | "IMPORTARDWG" | "DWGIN" => {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Dibujo DWG", &["dwg"]).pick_file() {
+                app.start_open_dwg(p);
+            }
+        }
+        "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT" => {
+            app.start_save_dwg(args.first().cloned());
+        }
+        "CONVERTIDORDWG" | "DWGCONVERTER" => {
+            let found = crate::dwg::detect();
+            let mut t = String::new();
+            if found.is_empty() {
+                t += crate::dwg::HOW_TO;
+            } else {
+                t += &format!("Convertidor en uso: {}\n{}\n\nOtros encontrados:\n", found[0].label(), found[0].path().display());
+                for c in found.iter().skip(1) {
+                    t += &format!("  {}  ({})\n", c.label(), c.path().display());
+                }
+                t += &format!("\nVersión de DWG al guardar: {} (cámbiela con GUARDARDWG <versión>: {})", app.dwg_version, crate::dwg::VERSIONS.join(", "));
+            }
+            app.dialogs.report = Some(("Compatibilidad con DWG".into(), t));
+        }
         "IMPORTARDXF" | "DXFIN" => {
             if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).pick_file() {
                 app.open_path(p);
