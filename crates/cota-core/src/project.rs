@@ -126,6 +126,9 @@ pub struct Layout {
     pub title: TitleBlock,
     #[serde(default)]
     pub viewports: Vec<Viewport>,
+    /// Espacio papel importado de un DWG/DXF (si existe, la hoja se dibuja tal cual, sin cajetín generado).
+    #[serde(default)]
+    pub paper_space: Option<crate::cad::PaperSpace>,
 }
 
 pub const PAPERS: [(&str, f64, f64); 7] = [
@@ -1061,7 +1064,7 @@ impl Project {
         let mut title = TitleBlock::default();
         title.project = self.name.clone();
         title.sheet_title = name.into();
-        self.layouts.push(Layout { id, name: name.into(), paper: pn.into(), paper_w: w, paper_h: h, scale, center, title, viewports: vec![] });
+        self.layouts.push(Layout { id, name: name.into(), paper: pn.into(), paper_w: w, paper_h: h, scale, center, title, viewports: vec![], paper_space: None });
         id
     }
 
@@ -1070,64 +1073,53 @@ impl Project {
         let k = 1000.0 / scale;
         let (mw, mh) = (vw / k, vh / k);
         let win = BBox { min: P2::new(center.x - mw / 2.0, center.y - mh / 2.0), max: P2::new(center.x + mw / 2.0, center.y + mh / 2.0) };
-        let black = [0, 0, 0];
-        let tp = |p: P2| (vx + (p.x - win.min.x) * k, vy + (p.y - win.min.y) * k);
-        let print_col = |c: Rgb| -> Rgb {
-            // blanco y colores muy claros se imprimen en negro; el resto se oscurece un poco
-            let lum = 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64;
-            let grey = (c[0] as i32 - c[1] as i32).abs() < 25 && (c[1] as i32 - c[2] as i32).abs() < 25;
-            if lum > 200.0 {
-                black
-            } else if grey && lum < 120.0 {
-                // cuadrículas y líneas tenues pensadas para fondo oscuro: gris claro en papel
-                [185, 185, 185]
-            } else {
-                [(c[0] as f64 * 0.8) as u8, (c[1] as f64 * 0.8) as u8, (c[2] as f64 * 0.8) as u8]
-            }
-        };
-        pg.clip_begin(vx, vy, vw, vh);
-        for p in prims {
-            if !p.bbox().intersects(&win) {
-                continue;
-            }
-            let c = print_col(p.color);
-            match &p.kind {
-                PrimKind::Tri { pts } => {
-                    pg.fill(p.color);
-                    pg.fill_poly(&[tp(pts[0]), tp(pts[1]), tp(pts[2])]);
-                }
-                PrimKind::Poly { pts, closed } => {
-                    pg.stroke(c, 0.13 * p.width as f64);
-                    let v: Vec<(f64, f64)> = pts.iter().map(|q| tp(*q)).collect();
-                    pg.polyline(&v, *closed);
-                }
-                PrimKind::Circle { c: cc, r } => {
-                    pg.stroke(c, 0.13 * p.width as f64);
-                    let v: Vec<(f64, f64)> = crate::cad::arc_points(*cc, *r, 0.0, std::f64::consts::TAU, 36).into_iter().map(tp).collect();
-                    pg.polyline(&v, true);
-                }
-                PrimKind::Marker { p: q } => {
-                    pg.stroke(c, 0.13);
-                    let (x, y) = tp(*q);
-                    let s = 0.8;
-                    pg.line((x - s, y - s), (x + s, y + s));
-                    pg.line((x - s, y + s), (x + s, y - s));
-                }
-                PrimKind::Text { p: q, h, rot, s, align } => {
-                    let (x, y) = tp(*q);
-                    let a = match align {
-                        Align::Left => 0,
-                        Align::Center => 1,
-                        Align::Right => 2,
-                    };
-                    pg.text(x, y, h * k, *rot, s, a, c);
-                }
-            }
+        let map = |p: P2| (vx + (p.x - win.min.x) * k, vy + (p.y - win.min.y) * k);
+        plot_mapped(pg, prims, Some(vp), &win, &map, k, 0.0, &self.label_scales());
+    }
+
+    /// Capas de etiquetas de Civil 3D → escala con la que se exportaron.
+    pub fn label_scales(&self) -> std::collections::HashMap<String, f64> {
+        self.layers.iter().filter_map(|l| l.label_scale.map(|s| (l.name.clone(), s))).collect()
+    }
+
+    /// Primitivas (en mm de papel) de las entidades del espacio papel importado.
+    pub fn paper_prims(&self, l: &Layout) -> Vec<Prim> {
+        let Some(ps) = &l.paper_space else { return vec![] };
+        let mut out = Vec::new();
+        for e in &ps.entities {
+            let lc = match self.layer(&e.layer) {
+                Some(ly) if !ly.visible() => continue,
+                Some(ly) => ly.color,
+                None => 7,
+            };
+            out.extend(crate::cad::entity_prims(e, lc));
         }
-        pg.clip_end();
+        out
+    }
+
+    fn plot_imported(&self, l: &Layout, prims: &[Prim]) -> Page {
+        let mut pg = Page::new(l.paper_w, l.paper_h);
+        let ps = l.paper_space.as_ref().unwrap();
+        let labels = self.label_scales();
+        for v in &ps.viewports {
+            let rect = (v.center.x - v.w / 2.0, v.center.y - v.h / 2.0, v.w, v.h);
+            let win = v.model_window();
+            let map = |p: P2| {
+                let q = v.to_paper(p);
+                (q.x, q.y)
+            };
+            plot_mapped(&mut pg, prims, Some(rect), &win, &map, v.k(), v.twist, &labels);
+        }
+        let paper = self.paper_prims(l);
+        let all = BBox { min: P2::new(-1e9, -1e9), max: P2::new(1e9, 1e9) };
+        plot_mapped(&mut pg, &paper, None, &all, &|p: P2| (p.x, p.y), 1.0, 0.0, &Default::default());
+        pg
     }
 
     pub fn plot_layout(&self, l: &Layout, prims: &[Prim]) -> Page {
+        if l.paper_space.is_some() {
+            return self.plot_imported(l, prims);
+        }
         let mut pg = Page::new(l.paper_w, l.paper_h);
         let black = [0, 0, 0];
         let (vx, vy, vw, vh) = l.viewport_mm();
@@ -1232,13 +1224,67 @@ impl Project {
                 self.layers.push(l.clone());
             }
         }
+        for ln in &imp.label_layers {
+            self.ensure_layer(ln, 7);
+            if let Some(ly) = self.layers.iter_mut().find(|l| &l.name == ln) {
+                ly.label_scale = Some(imp.label_scale);
+            }
+        }
         let n = imp.entities.len();
         for (g, (layer, color)) in imp.entities.into_iter().zip(imp.entity_layers.into_iter()) {
             self.ensure_layer(&layer, 7);
             let id = self.new_id();
             self.entities.push(Entity { id, layer, color, geom: g });
         }
+        let mut nl = 0;
+        for il in imp.layouts {
+            if il.entities.is_empty() && il.viewports.is_empty() {
+                continue;
+            }
+            let o = il.sheet_min;
+            let (w, h) = ((il.sheet_max.x - o.x).max(10.0), (il.sheet_max.y - o.y).max(10.0));
+            let mut ents = Vec::new();
+            for (g, layer, color) in il.entities {
+                self.ensure_layer(&layer, 7);
+                let id = self.new_id();
+                let mut e = Entity { id, layer, color, geom: g };
+                e.transform(&|p: P2| P2::new(p.x - o.x, p.y - o.y), 0.0, 1.0);
+                ents.push(e);
+            }
+            let vps: Vec<crate::cad::PaperViewport> = il.viewports.into_iter().map(|mut v| {
+                v.center = P2::new(v.center.x - o.x, v.center.y - o.y);
+                v
+            }).collect();
+            let mut name = il.name.clone();
+            let mut i = 2;
+            while self.layouts.iter().any(|l| l.name == name) {
+                name = format!("{} ({})", il.name, i);
+                i += 1;
+            }
+            let id = self.new_id();
+            let main = vps.iter().max_by(|a, b| (a.w * a.h).partial_cmp(&(b.w * b.h)).unwrap());
+            let (scale, center) = main.map(|v| (v.scale_den(), v.view_center)).unwrap_or((1000.0, P2::new(0.0, 0.0)));
+            let mut title = TitleBlock::default();
+            title.project = self.name.clone();
+            title.sheet_title = name.clone();
+            self.layouts.push(Layout {
+                id,
+                name,
+                paper: format!("{:.0} × {:.0} mm (importado)", w, h),
+                paper_w: w,
+                paper_h: h,
+                scale,
+                center,
+                title,
+                viewports: vec![],
+                paper_space: Some(crate::cad::PaperSpace { sheet_min: P2::new(0.0, 0.0), sheet_max: P2::new(w, h), entities: ents, viewports: vps }),
+            });
+            nl += 1;
+        }
         let mut msg = format!("Se importaron {} entidades", n);
+        if nl > 0 {
+            msg += &format!(" y {} presentaciones", nl);
+        }
         if imp.blocks_expanded > 0 {
             msg += &format!(" ({} inserciones de bloque expandidas)", imp.blocks_expanded);
         }
@@ -1516,4 +1562,85 @@ mod tests {
         assert_eq!(nice_step(23.0), 20.0);
         assert_eq!(nice_step(4.0), 5.0);
     }
+}
+
+
+/// Color de impresión: blanco y colores muy claros en negro; grises oscuros (pensados para fondo negro) en gris claro.
+pub fn print_color(c: Rgb) -> Rgb {
+    let lum = 0.299 * c[0] as f64 + 0.587 * c[1] as f64 + 0.114 * c[2] as f64;
+    let grey = (c[0] as i32 - c[1] as i32).abs() < 25 && (c[1] as i32 - c[2] as i32).abs() < 25;
+    if lum > 200.0 {
+        [0, 0, 0]
+    } else if grey && lum < 120.0 {
+        [185, 185, 185]
+    } else {
+        [(c[0] as f64 * 0.8) as u8, (c[1] as f64 * 0.8) as u8, (c[2] as f64 * 0.8) as u8]
+    }
+}
+
+/// Dibuja primitivas en una página con una transformación modelo→papel cualquiera (k = mm por unidad).
+fn plot_mapped(pg: &mut Page, prims: &[Prim], clip: Option<(f64, f64, f64, f64)>, win: &BBox, map: &dyn Fn(P2) -> (f64, f64), k: f64, rot_off: f64, labels: &std::collections::HashMap<String, f64>) {
+    if let Some((x, y, w, h)) = clip {
+        pg.clip_begin(x, y, w, h);
+    }
+    for p in prims {
+        if !p.bbox().intersects(win) {
+            continue;
+        }
+        let c = print_color(p.color);
+        match &p.kind {
+            PrimKind::Tri { pts } => {
+                pg.fill(p.color);
+                pg.fill_poly(&[map(pts[0]), map(pts[1]), map(pts[2])]);
+            }
+            PrimKind::Poly { pts, closed } => {
+                pg.stroke(c, 0.13 * p.width as f64);
+                let v: Vec<(f64, f64)> = pts.iter().map(|q| map(*q)).collect();
+                pg.polyline(&v, *closed);
+            }
+            PrimKind::Circle { c: cc, r } => {
+                pg.stroke(c, 0.13 * p.width as f64);
+                let v: Vec<(f64, f64)> = crate::cad::arc_points(*cc, *r, 0.0, std::f64::consts::TAU, 36).into_iter().map(map).collect();
+                pg.polyline(&v, true);
+            }
+            PrimKind::Marker { p: q } => {
+                pg.stroke(c, 0.13);
+                let (x, y) = map(*q);
+                let s = 0.8;
+                pg.line((x - s, y - s), (x + s, y + s));
+                pg.line((x - s, y + s), (x + s, y - s));
+            }
+            PrimKind::Text { p: q, h, rot, s, align } => {
+                let (x, y) = map(*q);
+                let (hh, ang, al) = label_text(*h, k, *rot + rot_off, *align, labels.get(&p.layer).copied());
+                let a = match al {
+                    Align::Left => 0,
+                    Align::Center => 1,
+                    Align::Right => 2,
+                };
+                pg.text(x, y, hh, ang, s, a, c);
+            }
+        }
+    }
+    if clip.is_some() {
+        pg.clip_end();
+    }
+}
+
+/// Altura y giro en papel de un texto. Las etiquetas de Civil 3D (capas con escala de etiqueta) conservan
+/// su tamaño impreso y se voltean para leerse de izquierda a derecha, como en Civil 3D.
+pub fn label_text(h: f64, k: f64, ang: f64, align: Align, label_scale: Option<f64>) -> (f64, f64, Align) {
+    let Some(ls) = label_scale else { return (h * k, ang, align) };
+    let hh = h * 1000.0 / ls;
+    let mut a = ang.rem_euclid(std::f64::consts::TAU);
+    let mut al = align;
+    if a > std::f64::consts::FRAC_PI_2 + 0.02 && a < 1.5 * std::f64::consts::PI - 0.02 {
+        a -= std::f64::consts::PI;
+        al = match align {
+            Align::Left => Align::Right,
+            Align::Right => Align::Left,
+            Align::Center => Align::Center,
+        };
+    }
+    (hh, a, al)
 }

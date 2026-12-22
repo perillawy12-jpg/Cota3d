@@ -156,6 +156,7 @@ pub struct Dialogs {
     pub report: Option<(String, String)>,
     pub new_layer: String,
     pub last_cp: Option<(String, f64)>,
+    pub traverse: crate::edit_tools::TraverseDlg,
 }
 
 /// Punto de deshacer agrupado: varias ediciones seguidas del mismo campo cuentan como una.
@@ -837,6 +838,7 @@ pub fn show_all(app: &mut App, ctx: &egui::Context) {
     hydrology_dlg(app, ctx);
     dxf_to_surface(app, ctx);
     report_dlg(app, ctx);
+    crate::edit_tools::traverse_dlg(app, ctx);
 }
 
 fn win(title: &str) -> egui::Window<'_> {

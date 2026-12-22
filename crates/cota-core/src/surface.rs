@@ -285,6 +285,31 @@ impl Tin {
         Some(tri_slope(self.tri(ti)))
     }
 
+    /// Gota de agua: trayectoria de máxima pendiente desde `p` hasta un punto bajo o el borde.
+    pub fn water_drop(&self, p: P2, step: f64) -> Vec<P3> {
+        let mut out = Vec::new();
+        let Some(z0) = self.elevation_at(p) else { return out };
+        out.push(P3::new(p.x, p.y, z0));
+        let mut cur = p;
+        let mut z = z0;
+        for _ in 0..20000 {
+            let Some((sl, az)) = self.slope_at(cur) else { break };
+            if sl < 1e-6 {
+                break;
+            }
+            let d = crate::geom::P2::new(az.sin(), az.cos());
+            let nxt = cur.add(d.scale(step));
+            let Some(nz) = self.elevation_at(nxt) else { break };
+            if nz >= z - 1e-9 {
+                break;
+            }
+            out.push(P3::new(nxt.x, nxt.y, nz));
+            cur = nxt;
+            z = nz;
+        }
+        out
+    }
+
     /// Muestrea la superficie a lo largo de una polilínea cada `step` m (incluye vértices).
     pub fn sample_along(&self, pts: &[P2], step: f64) -> Vec<(f64, Option<f64>)> {
         let mut out = Vec::new();

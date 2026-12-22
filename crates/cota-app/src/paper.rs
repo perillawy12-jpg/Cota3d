@@ -90,6 +90,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, lid: u64) {
     }
     let (pc, s) = (app.paper_center, app.paper_scale);
     let to = |x: f64, y: f64| Pos2::new(rect.center().x + (x as f32 - pc.x) * s, rect.center().y - (y as f32 - pc.y) * s);
+    let labels = app.doc.label_scales();
+    if l.paper_space.is_some() {
+        show_imported(app, &painter, rect, &l, &to, s, &labels);
+        return;
+    }
     // hoja con sombra
     let sheet = egui::Rect::from_two_pos(to(0.0, 0.0), to(l.paper_w, l.paper_h));
     painter.rect_filled(sheet.translate(egui::vec2(5.0, 5.0)), 0.0, Color32::from_black_alpha(90));
@@ -110,59 +115,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, lid: u64) {
         }
         let vp = painter.with_clip_rect(vr.intersect(rect));
         let tp = |p: P2| to(vx + (p.x - win.min.x) * k, vy + (p.y - win.min.y) * k);
-        let mut mesh = egui::Mesh::default();
-        for pr in &app.prims {
-            if !pr.bbox().intersects(&win) {
-                continue;
-            }
-            let c = paper_col(pr.color);
-            match &pr.kind {
-                PrimKind::Poly { pts, closed } => {
-                    let v: Vec<Pos2> = pts.iter().map(|q| tp(*q)).collect();
-                    let st = Stroke::new((pr.width * 0.5).max(0.5), c);
-                    if *closed {
-                        vp.add(Shape::closed_line(v, st));
-                    } else {
-                        vp.add(Shape::line(v, st));
-                    }
-                }
-                PrimKind::Tri { pts } => {
-                    let b = mesh.vertices.len() as u32;
-                    for q in pts {
-                        mesh.colored_vertex(tp(*q), theme::rgb(pr.color).linear_multiply(0.7));
-                    }
-                    mesh.add_triangle(b, b + 1, b + 2);
-                }
-                PrimKind::Circle { c: cc, r } => {
-                    vp.add(Shape::circle_stroke(tp(*cc), ((*r * k) as f32 * s).max(1.0), Stroke::new(0.7, c)));
-                }
-                PrimKind::Marker { p } => {
-                    let q = tp(*p);
-                    vp.line_segment([q + egui::vec2(-2.0, -2.0), q + egui::vec2(2.0, 2.0)], Stroke::new(0.7, c));
-                    vp.line_segment([q + egui::vec2(-2.0, 2.0), q + egui::vec2(2.0, -2.0)], Stroke::new(0.7, c));
-                }
-                PrimKind::Text { p, h, rot, s: txt, align } => {
-                    let px = (*h * k) as f32 * s * 1.38;
-                    if px >= 3.5 && px < 300.0 {
-                        let galley = vp.layout_no_wrap(txt.clone(), egui::FontId::proportional(px), c);
-                        let w = galley.size().x;
-                        let dx = match align {
-                            Align::Left => 0.0,
-                            Align::Center => -w / 2.0,
-                            Align::Right => -w,
-                        };
-                        let ang = -(*rot as f32);
-                        let (sn, cs) = ang.sin_cos();
-                        let oy = -px * 0.8;
-                        let pos = tp(*p) + egui::vec2(dx * cs - oy * sn, dx * sn + oy * cs);
-                        vp.add(Shape::Text(egui::epaint::TextShape::new(pos, galley, c).with_angle(ang)));
-                    }
-                }
-            }
-        }
-        if !mesh.vertices.is_empty() {
-            vp.add(Shape::mesh(mesh));
-        }
+        draw_prims(&vp, &app.prims, &win, &tp, k, s, 0.0, &labels, false);
         painter.add(Shape::closed_line(vec![vr.left_top(), vr.right_top(), vr.right_bottom(), vr.left_bottom()], Stroke::new(lw, black)));
         if !title.is_empty() {
             painter.text(to(vx + vw / 2.0, vy - 3.0), egui::Align2::CENTER_TOP, format!("{}  ESC. 1:{:.0}", title, scale), egui::FontId::proportional((3.0 * s).clamp(6.0, 40.0)), black);
@@ -203,4 +156,92 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, lid: u64) {
     painter.add(Shape::closed_line(vec![to(nx, ny + 10.0), to(nx + 4.0, ny - 4.0), to(nx, ny)], Stroke::new(thin, black)));
     painter.text(to(nx, ny + 16.0), egui::Align2::CENTER_TOP, "N", fs(3.5), black);
     painter.text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, format!("{}  ·  {}  ·  Escala 1:{:.0}  ·  doble clic para editar", l.name, l.paper, l.scale), egui::FontId::proportional(12.5), theme::TEXT);
+}
+
+/// Dibuja primitivas con una transformación modelo→pantalla (k = mm de papel por unidad, s = px por mm).
+#[allow(clippy::too_many_arguments)]
+fn draw_prims(vp: &egui::Painter, prims: &[cota_core::cad::Prim], win: &BBox, tp: &dyn Fn(P2) -> Pos2, k: f64, s: f32, rot_off: f64, labels: &std::collections::HashMap<String, f64>, paper_entities: bool) {
+    let mut mesh = egui::Mesh::default();
+    for pr in prims {
+        if !pr.bbox().intersects(win) {
+            continue;
+        }
+        let c = paper_col(pr.color);
+        match &pr.kind {
+            PrimKind::Poly { pts, closed } => {
+                let v: Vec<Pos2> = pts.iter().map(|q| tp(*q)).collect();
+                let w = if paper_entities { 0.8 } else { (pr.width * 0.5).max(0.5) };
+                let st = Stroke::new(w, c);
+                if *closed {
+                    vp.add(Shape::closed_line(v, st));
+                } else {
+                    vp.add(Shape::line(v, st));
+                }
+            }
+            PrimKind::Tri { pts } => {
+                let b = mesh.vertices.len() as u32;
+                for q in pts {
+                    mesh.colored_vertex(tp(*q), theme::rgb(pr.color).linear_multiply(0.7));
+                }
+                mesh.add_triangle(b, b + 1, b + 2);
+            }
+            PrimKind::Circle { c: cc, r } => {
+                vp.add(Shape::circle_stroke(tp(*cc), ((*r * k) as f32 * s).max(1.0), Stroke::new(0.7, c)));
+            }
+            PrimKind::Marker { p } => {
+                let q = tp(*p);
+                vp.line_segment([q + egui::vec2(-2.0, -2.0), q + egui::vec2(2.0, 2.0)], Stroke::new(0.7, c));
+                vp.line_segment([q + egui::vec2(-2.0, 2.0), q + egui::vec2(2.0, -2.0)], Stroke::new(0.7, c));
+            }
+            PrimKind::Text { p, h, rot, s: txt, align } => {
+                let (hmm, ang, al) = cota_core::project::label_text(*h, k, *rot + rot_off, *align, labels.get(&pr.layer).copied());
+                let px = hmm as f32 * s * 1.38;
+                if px >= 3.5 && px < 400.0 {
+                    let galley = vp.layout_no_wrap(txt.clone(), egui::FontId::proportional(px), c);
+                    let w = galley.size().x;
+                    let dx = match al {
+                        Align::Left => 0.0,
+                        Align::Center => -w / 2.0,
+                        Align::Right => -w,
+                    };
+                    let ang = -(ang as f32);
+                    let (sn, cs) = ang.sin_cos();
+                    let oy = -px * 0.8;
+                    let pos = tp(*p) + egui::vec2(dx * cs - oy * sn, dx * sn + oy * cs);
+                    vp.add(Shape::Text(egui::epaint::TextShape::new(pos, galley, c).with_angle(ang)));
+                } else if px >= 1.0 && px < 3.5 {
+                    // texto diminuto: una raya gris para no saturar
+                    let q = tp(*p);
+                    let len = txt.chars().count() as f32 * px * 0.6;
+                    let ang = -(ang as f32);
+                    vp.line_segment([q, q + egui::vec2(len * ang.cos(), len * ang.sin())], Stroke::new(px * 0.5, c.linear_multiply(0.5)));
+                }
+            }
+        }
+    }
+    if !mesh.vertices.is_empty() {
+        vp.add(Shape::mesh(mesh));
+    }
+}
+
+/// Presentación importada de un DWG/DXF: hoja, cajetín y ventanas tal como vienen del archivo.
+fn show_imported(app: &mut App, painter: &egui::Painter, rect: egui::Rect, l: &cota_core::project::Layout, to: &dyn Fn(f64, f64) -> Pos2, s: f32, labels: &std::collections::HashMap<String, f64>) {
+    let ps = l.paper_space.as_ref().unwrap();
+    let sheet = egui::Rect::from_two_pos(to(0.0, 0.0), to(l.paper_w, l.paper_h));
+    painter.rect_filled(sheet.translate(egui::vec2(5.0, 5.0)), 0.0, Color32::from_black_alpha(90));
+    painter.rect_filled(sheet, 0.0, Color32::WHITE);
+    for v in &ps.viewports {
+        let vr = egui::Rect::from_two_pos(to(v.center.x - v.w / 2.0, v.center.y - v.h / 2.0), to(v.center.x + v.w / 2.0, v.center.y + v.h / 2.0));
+        let vpp = painter.with_clip_rect(vr.intersect(rect));
+        let tp = |p: P2| {
+            let q = v.to_paper(p);
+            to(q.x, q.y)
+        };
+        draw_prims(&vpp, &app.prims, &v.model_window(), &tp, v.k(), s, v.twist, labels, false);
+    }
+    let paper = app.doc.paper_prims(l);
+    let all = BBox { min: P2::new(-1e9, -1e9), max: P2::new(1e9, 1e9) };
+    draw_prims(painter, &paper, &all, &|p: P2| to(p.x, p.y), 1.0, s, 0.0, &Default::default(), true);
+    let scales: Vec<String> = ps.viewports.iter().map(|v| format!("1:{:.0}", v.scale_den())).collect();
+    painter.text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, format!("{}  ·  {}  ·  ventanas {}  ·  importada del DWG", l.name, l.paper, if scales.is_empty() { "—".into() } else { scales.join(", ") }), egui::FontId::proportional(12.5), theme::TEXT);
 }

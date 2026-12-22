@@ -12,5 +12,8 @@ pub mod landxml;
 pub mod pdf;
 pub mod project;
 pub mod sample;
+pub mod edit;
+pub mod survey;
+pub mod rail;
 
 pub use project::Project;

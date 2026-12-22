@@ -19,6 +19,41 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
     use Col::*;
     use Icon as I;
     match tab {
+        Ribbon::Gestionar => vec![
+            Panel { title: "Limpieza", cols: vec![Large(I::Purge, "Purgar capas", "PURGAR"), Large(I::Rotate, "Recalcular todo", "RECALCULAR")] },
+            Panel { title: "Normas y capas", cols: vec![Large(I::Layers, "Administrador de capas", "CAPA"), Large(I::Settings, "Configuración del dibujo", "CONFIG")] },
+            Panel { title: "Aplicaciones", cols: vec![Large(I::Dwg, "Convertidor DWG", "CONVERTIDORDWG"), Large(I::CommandLine, "Línea de comandos", "LINEACOMANDOS")] },
+        ],
+        Ribbon::Topografia => vec![
+            Panel { title: "Datos de levantamiento", cols: vec![Large(I::ImportPoints, "Importar puntos", "IMPORTARPUNTOS"), Stack(vec![(I::PointEditor, "Editor de puntos", "EDITORPUNTOS"), (I::PointGroups, "Grupos de puntos", "GRUPOS"), (I::CogoPoint, "Punto COGO", "COGO")])] },
+            Panel { title: "Poligonales", cols: vec![Large(I::Traverse, "Editor de poligonal", "POLIGONAL")] },
+            Panel { title: "Figuras", cols: vec![Large(I::Figures, "Figuras por código", "FIGURAS")] },
+            Panel { title: "Consultas", cols: vec![Stack(vec![(I::IdPoint, "ID de punto", "ID"), (I::Distance, "Distancia", "DIST"), (I::StationOffset, "Abscisa / desplaz.", "ABSDESP")])] },
+        ],
+        Ribbon::Ferroviario => vec![
+            Panel { title: "Trazado", cols: vec![Large(I::Alignment, "Alineamiento ferroviario", "ALINEAMIENTO"), Large(I::AlignEdit, "Editar alineamiento", "EDITARALIN")] },
+            Panel { title: "Peralte (cant)", cols: vec![Large(I::Cant, "Tabla de peralte", "PERALTEFERRO")] },
+            Panel { title: "Vía", cols: vec![Large(I::Rail, "Líneas de riel", "RIELES"), Large(I::Corridor, "Obra lineal", "CORREDOR")] },
+        ],
+        Ribbon::Transparentes => vec![
+            Panel {
+                title: "Planta (al pedir un punto)",
+                cols: vec![
+                    Stack(vec![(I::Transparent, "'NE  Norte / Este", "'NE"), (I::Transparent, "'BD  Rumbo / distancia", "'BD"), (I::Transparent, "'ZD  Azimut / distancia", "'ZD")]),
+                    Stack(vec![(I::Transparent, "'AD  Ángulo / distancia", "'AD"), (I::Transparent, "'PD  Distancia en dirección", "'PD"), (I::Transparent, "'SO  Abscisa / desplazamiento", "'SO")]),
+                    Stack(vec![(I::Transparent, "'PN  Número de punto", "'PN"), (I::Transparent, "@dx,dy  Relativa", "'@"), (I::Transparent, "@d<ang  Polar", "'@<")]),
+                ],
+            },
+        ],
+        Ribbon::Express => vec![
+            Panel { title: "Modificar", cols: vec![Stack(vec![(I::Join, "Unir", "UNIR"), (I::Explode, "Descomponer", "DESCOMPONER"), (I::Break, "Partir", "PARTIR")]), Stack(vec![(I::ArrayRect, "Matriz rectangular", "MATRIZ"), (I::ArrayPolar, "Matriz polar", "MATRIZPOLAR"), (I::Offset, "Desfase", "DESFASE")])] },
+            Panel { title: "Capas", cols: vec![Large(I::Purge, "Purgar capas", "PURGAR"), Large(I::Layers, "Capas", "CAPA")] },
+            Panel { title: "Consultas", cols: vec![Large(I::List, "Listar", "LISTAR")] },
+        ],
+        Ribbon::Ayuda => vec![
+            Panel { title: "Ayuda", cols: vec![Large(I::Help, "Comandos", "AYUDA"), Large(I::Report, "Comparación con Civil 3D", "COBERTURA")] },
+            Panel { title: "Aprender", cols: vec![Large(I::Sample, "Proyecto de ejemplo", "EJEMPLO")] },
+        ],
         Ribbon::Inicio => vec![
             Panel { title: "Paletas", cols: vec![Stack(vec![(I::Toolspace, "Toolspace", "TOOLSPACE"), (I::Properties, "Propiedades", "PROPIEDADES"), (I::View3d, "Visor 3D", "VISOR3D")])] },
             Panel {
@@ -46,16 +81,18 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                 title: "Dibujo",
                 cols: vec![
                     Stack(vec![(I::Line, "Línea", "LINEA"), (I::Polyline, "Polilínea", "PLINEA"), (I::Circle, "Círculo", "CIRCULO")]),
-                    Stack(vec![(I::Arc, "Arco", "ARCO"), (I::Text, "Texto", "TEXTO"), (I::Dim, "Cota", "COTA")]),
+                    Stack(vec![(I::Arc, "Arco", "ARCO"), (I::Rect, "Rectángulo", "RECTANGULO"), (I::Polygon, "Polígono", "POLIGONO")]),
                 ],
             },
             Panel {
                 title: "Modificar",
                 cols: vec![
                     Stack(vec![(I::Move, "Desplazar", "MOVER"), (I::Copy, "Copiar", "COPIAR"), (I::Rotate, "Girar", "ROTAR")]),
-                    Stack(vec![(I::Scale, "Escala", "ESCALA"), (I::Mirror, "Simetría", "SIMETRIA"), (I::Erase, "Borrar", "BORRAR")]),
+                    Stack(vec![(I::Trim, "Recortar", "RECORTAR"), (I::Extend, "Alargar", "ALARGAR"), (I::Offset, "Desfase", "DESFASE")]),
+                    Stack(vec![(I::Fillet, "Empalme", "EMPALME"), (I::Mirror, "Simetría", "SIMETRIA"), (I::Erase, "Borrar", "BORRAR")]),
                 ],
             },
+            Panel { title: "Anotación", cols: vec![Stack(vec![(I::Text, "Texto", "TEXTO"), (I::Dim, "Cota", "COTA"), (I::Report, "Tabla de curvas", "TABLACURVAS")])] },
             Panel { title: "Capas", cols: vec![Large(I::Layers, "Propiedades de capa", "CAPA"), LayerCombo] },
         ],
         Ribbon::Insertar => vec![
@@ -94,6 +131,14 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Stack(vec![(I::Scale, "Escala", "ESCALA"), (I::Mirror, "Simetría", "SIMETRIA"), (I::Erase, "Borrar", "BORRAR")]),
                 ],
             },
+            Panel {
+                title: "Editar geometría",
+                cols: vec![
+                    Stack(vec![(I::Offset, "Desfase", "DESFASE"), (I::Trim, "Recortar", "RECORTAR"), (I::Extend, "Alargar", "ALARGAR")]),
+                    Stack(vec![(I::Fillet, "Empalme", "EMPALME"), (I::Break, "Partir", "PARTIR"), (I::Join, "Unir", "UNIR")]),
+                    Stack(vec![(I::Explode, "Descomponer", "DESCOMPONER"), (I::ArrayRect, "Matriz rectangular", "MATRIZ"), (I::ArrayPolar, "Matriz polar", "MATRIZPOLAR")]),
+                ],
+            },
             Panel { title: "Regenerar", cols: vec![Large(I::Rotate, "Recalcular todo", "RECALCULAR")] },
         ],
         Ribbon::Analizar => vec![
@@ -102,8 +147,10 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                 cols: vec![
                     Large(I::Distance, "Distancia", "DIST"),
                     Stack(vec![(I::Area, "Área", "AREA"), (I::Spot, "Cota y pendiente", "COTAPUNTO"), (I::StationOffset, "Abscisa / desplaz.", "ABSDESP")]),
+                    Stack(vec![(I::IdPoint, "ID de punto", "ID"), (I::List, "Listar", "LISTAR")]),
                 ],
             },
+            Panel { title: "Análisis de flujo", cols: vec![Large(I::WaterDrop, "Gota de agua", "GOTAAGUA")] },
             Panel {
                 title: "Volúmenes y materiales",
                 cols: vec![Large(I::Volumes, "Volúmenes de superficie", "PROPSUP"), Large(I::SectionView, "Volúmenes por secciones", "SECCIONES"), Large(I::Quantities, "Cantidades", "CANTIDADES")],
@@ -111,7 +158,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
             Panel { title: "Diseño", cols: vec![Large(I::Hydrology, "Hidrología", "HIDROLOGIA"), Large(I::Interference, "Interferencias", "INTERFERENCIAS")] },
         ],
         Ribbon::Vista => vec![
-            Panel { title: "Navegar", cols: vec![Large(I::ZoomExtents, "Extensión", "ZE"), Large(I::ZoomWindow, "Ventana", "ZW")] },
+            Panel { title: "Navegar", cols: vec![Large(I::Pan, "Encuadre", "ENCUADRE"), Large(I::ZoomExtents, "Extensión", "ZE"), Large(I::ZoomWindow, "Ventana", "ZW")] },
             Panel { title: "Visualización", cols: vec![Large(I::View3d, "Visor 3D", "VISOR3D"), Large(I::Grid, "Rejilla", "REJILLA")] },
             Panel { title: "Paletas", cols: vec![Stack(vec![(I::Toolspace, "Toolspace", "TOOLSPACE"), (I::Properties, "Propiedades", "PROPIEDADES"), (I::CommandLine, "Línea de comandos", "LINEACOMANDOS")])] },
         ],
@@ -247,7 +294,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             (Ribbon::Modificar, "Modificar"),
             (Ribbon::Analizar, "Analizar"),
             (Ribbon::Vista, "Vista"),
+            (Ribbon::Gestionar, "Gestionar"),
             (Ribbon::Salida, "Salida"),
+            (Ribbon::Topografia, "Topografía"),
+            (Ribbon::Ferroviario, "Ferroviario"),
+            (Ribbon::Transparentes, "Transparentes"),
+            (Ribbon::Express, "Express"),
+            (Ribbon::Ayuda, "Ayuda"),
         ] {
             let sel = app.ribbon == r;
             let galley = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), if sel { theme::TEXT } else { theme::MUTED });

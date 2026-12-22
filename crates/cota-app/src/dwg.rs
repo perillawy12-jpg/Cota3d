@@ -154,13 +154,22 @@ pub fn dwg_to_dxf(conv: &Converter, dwg: &Path) -> Result<Vec<u8>, String> {
     let out = dir.join("salida.dxf");
     match conv {
         Converter::AutoCad { exe, .. } => {
+            // 1) EXPORTTOAUTOCAD convierte los objetos de Civil 3D (superficies, alineamientos, etiquetas,
+            //    vistas de perfil y sección…) en geometría AutoCAD normal; sin esto se pierden en el DXF.
+            let exported = dir.join("exportado.dwg");
+            let scr1 = script(&dir, "a_export.scr", &["FILEDIA".into(), "0".into(), "-EXPORTTOAUTOCAD".into(), "".into(), format!("\"{}\"", exported.display()), "_.QUIT".into(), "_Y".into()])?;
+            let mut c1 = Command::new(exe);
+            c1.arg("/i").arg(&input).arg("/s").arg(&scr1);
+            let _ = run(c1, Duration::from_secs(600));
+            let src = if exported.is_file() && std::fs::metadata(&exported).map(|m| m.len() > 0).unwrap_or(false) { exported.clone() } else { input.clone() };
+            // 2) DXF del dibujo ya explotado
             let scr = script(
                 &dir,
                 "a_dxf.scr",
-                &["FILEDIA".into(), "0".into(), "_.DXFOUT".into(), format!("\"{}\"", out.display()), "_V".into(), "_2018".into(), "16".into(), "_.QUIT".into(), "_N".into()],
+                &["FILEDIA".into(), "0".into(), "_.DXFOUT".into(), format!("\"{}\"", out.display()), "_V".into(), "_2018".into(), "16".into(), "_.QUIT".into(), "_Y".into()],
             )?;
             let mut c = Command::new(exe);
-            c.arg("/i").arg(&input).arg("/s").arg(&scr);
+            c.arg("/i").arg(&src).arg("/s").arg(&scr);
             run(c, Duration::from_secs(300))?;
         }
         Converter::Oda(exe) => {

@@ -83,6 +83,26 @@ pub enum Icon {
     Report,
     Structure,
     Pipe,
+    Rect,
+    Polygon,
+    Offset,
+    Trim,
+    Extend,
+    Fillet,
+    Break,
+    Join,
+    Explode,
+    ArrayRect,
+    ArrayPolar,
+    List,
+    Purge,
+    Traverse,
+    Figures,
+    Rail,
+    Cant,
+    WaterDrop,
+    Transparent,
+    IdPoint,
 }
 
 fn tri_mesh(p: &Painter, pt: &dyn Fn(f32, f32) -> Pos2, w: f32) {
@@ -290,6 +310,118 @@ pub fn paint(p: &Painter, r: Rect, ic: Icon) {
             for (k, c) in [(0.0, BLUE), (0.18, GREEN), (0.36, YELLOW)] {
                 poly_fill(p, &pt, &[(0.5, 0.18 + k), (0.92, 0.36 + k), (0.5, 0.54 + k), (0.08, 0.36 + k)], c);
             }
+        }
+        Icon::Rect => {
+            p.add(Shape::closed_line(vec![pt(0.12, 0.25), pt(0.88, 0.25), pt(0.88, 0.75), pt(0.12, 0.75)], s(WHITE)));
+            for (x, y) in [(0.12, 0.75), (0.88, 0.25)] {
+                rect(p, &pt, x - 0.07, y - 0.07, x + 0.07, y + 0.07, BLUE, Stroke::NONE);
+            }
+        }
+        Icon::Polygon => {
+            let v: Vec<Pos2> = (0..6).map(|i| {
+                let a = std::f32::consts::TAU * i as f32 / 6.0;
+                pt(0.5 + 0.38 * a.cos(), 0.5 + 0.38 * a.sin())
+            }).collect();
+            p.add(Shape::closed_line(v, s(WHITE)));
+        }
+        Icon::Offset => {
+            polyline(p, &pt, &[(0.1, 0.7), (0.4, 0.35), (0.9, 0.35)], s(WHITE));
+            polyline(p, &pt, &[(0.1, 0.92), (0.48, 0.55), (0.9, 0.55)], s(CYAN));
+        }
+        Icon::Trim => {
+            p.line_segment([pt(0.65, 0.1), pt(0.65, 0.9)], s(YELLOW));
+            p.line_segment([pt(0.1, 0.5), pt(0.65, 0.5)], s(WHITE));
+            p.line_segment([pt(0.65, 0.5), pt(0.92, 0.5)], Stroke::new(w, Color32::from_rgb(0xF0, 0x60, 0x60)));
+            p.line_segment([pt(0.72, 0.4), pt(0.88, 0.6)], thin(Color32::from_rgb(0xF0, 0x60, 0x60)));
+            p.line_segment([pt(0.72, 0.6), pt(0.88, 0.4)], thin(Color32::from_rgb(0xF0, 0x60, 0x60)));
+        }
+        Icon::Extend => {
+            p.line_segment([pt(0.85, 0.1), pt(0.85, 0.9)], s(YELLOW));
+            p.line_segment([pt(0.1, 0.5), pt(0.45, 0.5)], s(WHITE));
+            p.line_segment([pt(0.45, 0.5), pt(0.78, 0.5)], Stroke::new(w, CYAN));
+            arrowhead(p, &pt, (0.82, 0.5), (1.0, 0.0), 0.16, CYAN);
+        }
+        Icon::Fillet => {
+            polyline(p, &pt, &[(0.15, 0.9), (0.15, 0.45)], s(WHITE));
+            curve(p, &pt, (0.15, 0.45), (0.15, 0.15), (0.45, 0.15), (0.45, 0.15), s(CYAN));
+            polyline(p, &pt, &[(0.45, 0.15), (0.9, 0.15)], s(WHITE));
+        }
+        Icon::Break => {
+            p.line_segment([pt(0.08, 0.6), pt(0.42, 0.4)], s(WHITE));
+            p.line_segment([pt(0.58, 0.6), pt(0.92, 0.4)], s(WHITE));
+            rect(p, &pt, 0.44, 0.44, 0.56, 0.56, Color32::from_rgb(0xF0, 0x60, 0x60), Stroke::NONE);
+        }
+        Icon::Join => {
+            polyline(p, &pt, &[(0.08, 0.7), (0.5, 0.3), (0.92, 0.7)], s(WHITE));
+            rect(p, &pt, 0.43, 0.23, 0.57, 0.37, GREEN, Stroke::NONE);
+        }
+        Icon::Explode => {
+            for d in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                p.line_segment([pt(0.5 + d.0 * 0.12, 0.5 + d.1 * 0.12), pt(0.5 + d.0 * 0.38, 0.5 + d.1 * 0.38)], s(YELLOW));
+            }
+            rect(p, &pt, 0.42, 0.42, 0.58, 0.58, Color32::from_rgb(0xF0, 0x8A, 0x40), Stroke::NONE);
+        }
+        Icon::ArrayRect => {
+            for i in 0..3 {
+                for j in 0..3 {
+                    let (x, y) = (0.12 + i as f32 * 0.28, 0.12 + j as f32 * 0.28);
+                    rect(p, &pt, x, y, x + 0.2, y + 0.2, if i + j == 0 { WHITE } else { GREY }, Stroke::NONE);
+                }
+            }
+        }
+        Icon::ArrayPolar => {
+            for i in 0..8 {
+                let a = std::f32::consts::TAU * i as f32 / 8.0;
+                let (x, y) = (0.5 + 0.34 * a.cos(), 0.5 + 0.34 * a.sin());
+                rect(p, &pt, x - 0.07, y - 0.07, x + 0.07, y + 0.07, if i == 0 { WHITE } else { GREY }, Stroke::NONE);
+            }
+            rect(p, &pt, 0.46, 0.46, 0.54, 0.54, YELLOW, Stroke::NONE);
+        }
+        Icon::List | Icon::IdPoint => {
+            rect(p, &pt, 0.18, 0.08, 0.82, 0.92, WHITE, thin(DGREY));
+            for k in 0..4 {
+                let y = 0.25 + k as f32 * 0.17;
+                p.line_segment([pt(0.3, y), pt(0.7, y)], thin(DGREY));
+            }
+            if ic == Icon::IdPoint {
+                p.circle_filled(pt(0.75, 0.75), side * 0.12, Color32::from_rgb(0xF0, 0x60, 0x60));
+            }
+        }
+        Icon::Purge => {
+            poly_fill(p, &pt, &[(0.25, 0.3), (0.75, 0.3), (0.68, 0.92), (0.32, 0.92)], GREY);
+            rect(p, &pt, 0.18, 0.2, 0.82, 0.3, DGREY, Stroke::NONE);
+            rect(p, &pt, 0.4, 0.1, 0.6, 0.2, DGREY, Stroke::NONE);
+        }
+        Icon::Traverse => {
+            polyline(p, &pt, &[(0.12, 0.85), (0.3, 0.3), (0.7, 0.18), (0.88, 0.7)], s(Color32::from_rgb(0xD0, 0x70, 0xF0)));
+            for (x, y) in [(0.12, 0.85), (0.3, 0.3), (0.7, 0.18), (0.88, 0.7)] {
+                p.add(Shape::convex_polygon(vec![pt(x, y - 0.08), pt(x - 0.07, y + 0.05), pt(x + 0.07, y + 0.05)], YELLOW, Stroke::NONE));
+            }
+        }
+        Icon::Figures => {
+            polyline(p, &pt, &[(0.1, 0.8), (0.35, 0.55), (0.6, 0.6), (0.9, 0.25)], s(CYAN));
+            for (x, y) in [(0.1, 0.8), (0.35, 0.55), (0.6, 0.6), (0.9, 0.25)] {
+                p.circle_filled(pt(x, y), side * 0.06, GREEN);
+            }
+        }
+        Icon::Rail | Icon::Cant => {
+            p.line_segment([pt(0.32, 0.05), pt(0.32, 0.95)], s(GREY));
+            p.line_segment([pt(0.68, 0.05), pt(0.68, 0.95)], s(GREY));
+            for k in 0..5 {
+                let y = 0.12 + k as f32 * 0.19;
+                rect(p, &pt, 0.18, y, 0.82, y + 0.07, BROWN, Stroke::NONE);
+            }
+            if ic == Icon::Cant {
+                p.line_segment([pt(0.1, 0.9), pt(0.9, 0.7)], s(YELLOW));
+            }
+        }
+        Icon::WaterDrop => {
+            poly_fill(p, &pt, &[(0.5, 0.08), (0.75, 0.5), (0.72, 0.72), (0.5, 0.9), (0.28, 0.72), (0.25, 0.5)], BLUE);
+            p.circle_filled(pt(0.42, 0.62), side * 0.07, WHITE);
+        }
+        Icon::Transparent => {
+            p.add(Shape::closed_line(vec![pt(0.1, 0.2), pt(0.9, 0.2), pt(0.9, 0.8), pt(0.1, 0.8)], thin(GREY)));
+            p.text(pt(0.5, 0.5), egui::Align2::CENTER_CENTER, "'", egui::FontId::proportional(side * 0.7), YELLOW);
         }
         Icon::Line => {
             p.line_segment([pt(0.15, 0.85), pt(0.85, 0.15)], s(WHITE));

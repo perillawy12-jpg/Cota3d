@@ -1,6 +1,6 @@
 //! Lectura y escritura DXF (ASCII). Escritura en formato R12 (AC1009), que abre cualquier versión
 //! de AutoCAD/Civil 3D; lectura de R12 a 2018+ (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC, POINT, TEXT, MTEXT, 3DFACE).
-use crate::cad::{Entity, Geometry, Layer, Prim, PrimKind};
+use crate::cad::{Entity, Geometry, Layer, PaperViewport, Prim, PrimKind};
 use crate::geom::{P2, P3};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -336,6 +336,21 @@ pub struct DxfImport {
     /// Objetos de Civil 3D u otras aplicaciones que vienen como proxies (sin geometría legible).
     pub proxies: usize,
     pub blocks_expanded: usize,
+    /// Presentaciones (espacio papel) con sus entidades y ventanas.
+    pub layouts: Vec<ImportedLayout>,
+    /// Capas con etiquetas de Civil 3D explotadas y la escala de anotación inferida.
+    pub label_layers: Vec<String>,
+    pub label_scale: f64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct ImportedLayout {
+    pub name: String,
+    pub order: i64,
+    pub sheet_min: P2,
+    pub sheet_max: P2,
+    pub entities: Vec<(Geometry, String, Option<u8>)>,
+    pub viewports: Vec<PaperViewport>,
 }
 
 fn strip_mtext(s: &str) -> String {
@@ -513,9 +528,22 @@ fn bspline(ctrl: &[P3], knots: &[f64], degree: usize, samples: usize) -> Vec<P3>
 struct Ctx<'a> {
     blocks: &'a HashMap<String, Block>,
     out: &'a mut DxfImport,
+    /// Profundidad dentro de bloques anónimos *U (objetos de Civil 3D explotados).
+    anon: usize,
+    text_stats: HashMap<String, (usize, usize, Vec<f64>)>,
 }
 
 fn emit(ctx: &mut Ctx, g: Geometry, layer: &str, color: Option<u8>) {
+    if let Geometry::Text { h, .. } = &g {
+        let st = ctx.text_stats.entry(layer.to_string()).or_insert((0, 0, Vec::new()));
+        st.1 += 1;
+        if ctx.anon > 0 {
+            st.0 += 1;
+            if st.2.len() < 2000 {
+                st.2.push(*h);
+            }
+        }
+    }
     if ctx.out.entities.len() < 3_000_000 {
         ctx.out.entities.push(g);
         ctx.out.entity_layers.push((layer.to_string(), color));
@@ -722,8 +750,15 @@ fn convert(ctx: &mut Ctx, r: &Rec, xf: &Xf, parent_layer: Option<&str>, parent_c
                     let total = local.then_parent(xf);
                     ctx.out.blocks_expanded += 1;
                     let recs = &blk.recs;
+                    let anon = name.starts_with("AecObjExplode");
+                    if anon {
+                        ctx.anon += 1;
+                    }
                     for sub in recs {
                         convert(ctx, sub, &total, Some(&layer), color.or(parent_color), depth + 1);
+                    }
+                    if anon {
+                        ctx.anon -= 1;
                     }
                 }
             }
@@ -801,6 +836,8 @@ pub fn read_dxf(bytes: &[u8]) -> Result<DxfImport, String> {
     let mut out = DxfImport::default();
     let mut blocks: HashMap<String, Block> = HashMap::new();
     let mut entities: Vec<Rec> = Vec::new();
+    let mut block_records: HashMap<String, String> = HashMap::new(); // handle → nombre
+    let mut layout_recs: Vec<Rec> = Vec::new();
     let mut section = String::new();
     let mut cur_block: Option<(String, Block)> = None;
     let mut k = 0;
@@ -838,6 +875,17 @@ pub fn read_dxf(bytes: &[u8]) -> Result<DxfImport, String> {
                 l.frozen = rec.i(70) & 1 == 1;
                 out.layers.push(l);
             }
+            continue;
+        }
+        if section == "TABLES" && kind == "BLOCK_RECORD" {
+            let rec = Rec { kind: kind.clone(), pairs: body, ..Default::default() };
+            if let (Some(h), Some(n)) = (rec.get(5), rec.get(2)) {
+                block_records.insert(h.to_uppercase(), n.to_string());
+            }
+            continue;
+        }
+        if section == "OBJECTS" && kind == "LAYOUT" {
+            layout_recs.push(Rec { kind: kind.clone(), pairs: body, ..Default::default() });
             continue;
         }
         if section != "ENTITIES" && section != "BLOCKS" {
@@ -880,14 +928,106 @@ pub fn read_dxf(bytes: &[u8]) -> Result<DxfImport, String> {
             _ => target.push(rec),
         }
     }
-    // 2) convertir las entidades del espacio modelo (las de espacio papel, código 67 = 1, se omiten)
-    let mut ctx = Ctx { blocks: &blocks, out: &mut out };
+    // 2) convertir las entidades del espacio modelo (las de espacio papel, código 67 = 1, van a su presentación)
+    let mut ctx = Ctx { blocks: &blocks, out: &mut out, anon: 0, text_stats: HashMap::new() };
+    let mut active_paper: Vec<Rec> = Vec::new();
     for r in &entities {
         if r.i(67) == 1 {
+            active_paper.push(r.clone());
             continue;
         }
         convert(&mut ctx, r, &Xf::id(), None, None, 0);
     }
+    // capas de etiquetas de Civil 3D: casi todos sus textos vienen de objetos explotados (*U)
+    let mut heights = Vec::new();
+    for (layer, (anon, total, hs)) in &ctx.text_stats {
+        if *total >= 3 && *anon as f64 >= 0.9 * *total as f64 {
+            if std::env::var("COTA_DEBUG").is_ok() {
+                let mut v = hs.clone();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                eprintln!("{} n={} mediana={:.3}", layer, total, v.get(v.len() / 2).copied().unwrap_or(0.0));
+            }
+            ctx.out.label_layers.push(layer.clone());
+            heights.extend(hs.iter().copied().filter(|h| *h > 0.0));
+        }
+    }
+    if !heights.is_empty() {
+        heights.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        // las etiquetas principales (percentil 90) suelen imprimirse a ~2.5 mm: de ahí la escala de exportación
+        let p90 = heights[(heights.len() * 9 / 10).min(heights.len() - 1)];
+        let raw = p90 * 1000.0 / 2.5;
+        let std = [100.0, 200.0, 250.0, 500.0, 750.0, 1000.0, 1250.0, 1500.0, 2000.0, 2500.0, 5000.0, 10000.0];
+        ctx.out.label_scale = std.iter().copied().min_by(|a, b| ((a / raw).ln().abs()).partial_cmp(&(b / raw).ln().abs()).unwrap()).unwrap();
+    }
+    ctx.text_stats.clear();
+    // 3) presentaciones
+    for lr in &layout_recs {
+        let name = lr.pairs.iter().filter(|p| p.0 == 1).map(|p| p.1.trim().to_string()).last().unwrap_or_default();
+        if name.eq_ignore_ascii_case("Model") || name.is_empty() {
+            continue;
+        }
+        let handle = lr.pairs.iter().filter(|p| p.0 == 330).map(|p| p.1.trim().to_uppercase()).last().unwrap_or_default();
+        let Some(bname) = block_records.get(&handle).cloned() else { continue };
+        let mut recs: Vec<Rec> = blocks.get(&bname).map(|b| b.recs.clone()).unwrap_or_default();
+        if bname.eq_ignore_ascii_case("*Paper_Space") {
+            recs.extend(active_paper.iter().cloned());
+        }
+        // unidades del papel: 0 = pulgadas, 1 = mm
+        let unit = if lr.i(72) == 0 { 25.4 } else { 1.0 };
+        let (mut pw, mut ph) = (lr.f(44), lr.f(45));
+        if lr.i(73) % 2 == 1 {
+            std::mem::swap(&mut pw, &mut ph);
+        }
+        let (ml, mb) = if lr.i(73) % 2 == 1 { (lr.f(41), lr.f(40)) } else { (lr.f(40), lr.f(41)) };
+        let xf = if unit != 1.0 { Xf { a: unit, b: 0.0, c: 0.0, d: unit, e: 0.0, f: 0.0, sz: unit, oz: 0.0 } } else { Xf::id() };
+        let mut lay = ImportedLayout { name, order: lr.i(71), sheet_min: P2::new(-ml, -mb), sheet_max: P2::new(pw - ml, ph - mb), ..Default::default() };
+        let start = ctx.out.entities.len();
+        let mut seen_vp = false;
+        for r in &recs {
+            if r.kind == "VIEWPORT" {
+                // la primera ventana (id 1) es la hoja misma; las demás son ventanas al modelo
+                let first = !seen_vp;
+                seen_vp = true;
+                if first || r.i(69) == 1 || r.i(68) < 0 {
+                    continue;
+                }
+                let (w, h) = (r.f(40) * unit, r.f(41) * unit);
+                if w <= 0.0 || h <= 0.0 || r.f(45) <= 0.0 {
+                    continue;
+                }
+                let twist = r.f(51).to_radians();
+                // centro de la vista en DCS (origen en el punto objetivo, girado por la torsión)
+                let dcs = P2::new(r.f(12), r.f(22)).rotate(-twist);
+                lay.viewports.push(PaperViewport {
+                    center: P2::new(r.f(10) * unit, r.f(20) * unit),
+                    w,
+                    h,
+                    view_center: P2::new(r.f(17) + dcs.x, r.f(27) + dcs.y),
+                    view_height: r.f(45),
+                    twist,
+                });
+                continue;
+            }
+            convert(&mut ctx, r, &xf, None, None, 0);
+        }
+        let geoms = ctx.out.entities.split_off(start);
+        let lays = ctx.out.entity_layers.split_off(start);
+        lay.entities = geoms.into_iter().zip(lays).map(|(g, (l, c))| (g, l, c)).collect();
+        // si la hoja no tiene tamaño, usar la extensión de lo dibujado
+        if pw <= 0.0 || ph <= 0.0 {
+            let mut bb = crate::geom::BBox::empty();
+            for (g, _, _) in &lay.entities {
+                let e = Entity { id: 0, layer: String::new(), color: None, geom: g.clone() };
+                bb.merge(&e.bbox());
+            }
+            if !bb.is_empty() {
+                lay.sheet_min = bb.min;
+                lay.sheet_max = bb.max;
+            }
+        }
+        ctx.out.layouts.push(lay);
+    }
+    out.layouts.sort_by_key(|l| l.order);
     Ok(out)
 }
 
@@ -951,6 +1091,25 @@ mod tests {
             }
             g => panic!("{:?}", g),
         }
+    }
+
+    #[test]
+    fn imports_layouts_with_viewports() {
+        let s = "0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nBLOCK_RECORD\n0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n0\nBLOCK_RECORD\n5\nAA\n2\n*Paper_Space\n0\nBLOCK_RECORD\n5\nBB\n2\n*Paper_Space0\n0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nBLOCKS\n0\nBLOCK\n2\n*Paper_Space0\n10\n0\n20\n0\n0\nLINE\n8\nCAJETIN\n10\n0\n20\n0\n11\n100\n21\n0\n0\nVIEWPORT\n8\n0\n69\n1\n0\nVIEWPORT\n8\nVP\n68\n1\n69\n2\n10\n50\n20\n40\n40\n80\n41\n60\n12\n1000\n22\n2000\n45\n600\n0\nENDBLK\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nM\n10\n0\n20\n0\n11\n1\n21\n1\n0\nTEXT\n8\nNOTA\n67\n1\n10\n5\n20\n5\n40\n3\n1\nHoja activa\n0\nENDSEC\n0\nSECTION\n2\nOBJECTS\n0\nLAYOUT\n1\n\n44\n420\n45\n297\n72\n1\n73\n0\n1\nPlano 1\n71\n1\n330\n1A\n330\nBB\n0\nLAYOUT\n1\n\n44\n297\n45\n210\n72\n1\n73\n0\n1\nPlano 2\n71\n2\n330\n1A\n330\nAA\n0\nLAYOUT\n1\nModel\n71\n0\n330\n1F\n0\nENDSEC\n0\nEOF\n";
+        let imp = read_dxf(s.as_bytes()).unwrap();
+        assert_eq!(imp.entities.len(), 1, "solo la línea del modelo");
+        assert_eq!(imp.layouts.len(), 2);
+        let l1 = &imp.layouts[0];
+        assert_eq!(l1.name, "Plano 1");
+        assert_eq!(l1.entities.len(), 1);
+        assert_eq!(l1.viewports.len(), 1);
+        let vp = &l1.viewports[0];
+        assert!((vp.k() - 0.1).abs() < 1e-12 && (vp.scale_den() - 10000.0).abs() < 1e-6);
+        assert!(vp.to_paper(P2::new(1000.0, 2000.0)).dist(P2::new(50.0, 40.0)) < 1e-9);
+        assert!((l1.sheet_max.x - 420.0).abs() < 1e-9);
+        let l2 = &imp.layouts[1];
+        assert_eq!(l2.name, "Plano 2");
+        assert!(matches!(&l2.entities[0].0, Geometry::Text { text, .. } if text == "Hoja activa"));
     }
 
     #[test]

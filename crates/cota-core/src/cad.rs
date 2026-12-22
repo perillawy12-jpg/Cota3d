@@ -62,11 +62,15 @@ pub struct Layer {
     pub locked: bool,
     pub linetype: String,
     pub lineweight: f32,
+    /// Etiquetas de Civil 3D exportadas a una escala de anotación fija (denominador): en las ventanas
+    /// su texto se dibuja con altura de papel constante, como hace Civil 3D con sus etiquetas.
+    #[serde(default)]
+    pub label_scale: Option<f64>,
 }
 
 impl Layer {
     pub fn new(name: &str, color: u8) -> Self {
-        Layer { name: name.into(), color, on: true, frozen: false, locked: false, linetype: "Continuous".into(), lineweight: 0.25 }
+        Layer { name: name.into(), color, on: true, frozen: false, locked: false, linetype: "Continuous".into(), lineweight: 0.25, label_scale: None }
     }
     pub fn visible(&self) -> bool {
         self.on && !self.frozen
@@ -283,6 +287,58 @@ pub fn dim_line(a: P2, b: P2, loc: P2) -> (P2, P2) {
     let n = d.perp();
     let off = loc.sub(a).dot(n);
     (a.add(n.scale(off)), b.add(n.scale(off)))
+}
+
+/// Ventana (viewport) de una presentación importada: posición en el papel (mm) y vista del modelo.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PaperViewport {
+    pub center: P2,
+    pub w: f64,
+    pub h: f64,
+    pub view_center: P2,
+    pub view_height: f64,
+    /// Giro de la vista (radianes).
+    pub twist: f64,
+}
+
+impl PaperViewport {
+    /// mm de papel por unidad de modelo.
+    pub fn k(&self) -> f64 {
+        if self.view_height > 0.0 {
+            self.h / self.view_height
+        } else {
+            1.0
+        }
+    }
+    /// Modelo → papel.
+    pub fn to_paper(&self, m: P2) -> P2 {
+        let k = self.k();
+        let d = m.sub(self.view_center).rotate(self.twist);
+        P2::new(self.center.x + d.x * k, self.center.y + d.y * k)
+    }
+    /// Caja del modelo visible en la ventana.
+    pub fn model_window(&self) -> BBox {
+        let k = self.k();
+        let (hw, hh) = (self.w / k / 2.0, self.h / k / 2.0);
+        let r = hw.hypot(hh);
+        if self.twist.abs() > 1e-9 {
+            BBox::from_points([P2::new(self.view_center.x - r, self.view_center.y - r), P2::new(self.view_center.x + r, self.view_center.y + r)])
+        } else {
+            BBox::from_points([P2::new(self.view_center.x - hw, self.view_center.y - hh), P2::new(self.view_center.x + hw, self.view_center.y + hh)])
+        }
+    }
+    pub fn scale_den(&self) -> f64 {
+        1000.0 / self.k()
+    }
+}
+
+/// Espacio papel importado de un DWG/DXF: hoja, entidades del papel (cajetín, notas) y ventanas.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PaperSpace {
+    pub sheet_min: P2,
+    pub sheet_max: P2,
+    pub entities: Vec<Entity>,
+    pub viewports: Vec<PaperViewport>,
 }
 
 // ------------------ Primitivas de dibujo ------------------

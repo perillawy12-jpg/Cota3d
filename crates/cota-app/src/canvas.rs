@@ -575,13 +575,21 @@ fn draw_tool_preview(app: &App, painter: &egui::Painter, xf: &Xf, c: P2) {
 }
 
 impl App {
-    fn ground_z(&self, p: P2) -> Option<f64> {
+    pub fn ground_z(&self, p: P2) -> Option<f64> {
         self.doc.surfaces.iter().filter(|s| !s.name.starts_with("Rasante")).find_map(|s| s.tin.elevation_at(p))
     }
 
     /// Un punto (clic o coordenada escrita) para la herramienta activa.
     pub fn tool_point(&mut self, p: P2) {
         let mut tool = std::mem::replace(&mut self.tool, Tool::Select);
+        if matches!(tool, Tool::Rect(_) | Tool::Polygon { .. } | Tool::Offset { .. } | Tool::Trim | Tool::Extend | Tool::Fillet { .. } | Tool::Break | Tool::ArrayPolar { .. } | Tool::IdPoint | Tool::Pan(_) | Tool::WaterDrop) {
+            let keep = self.edit_tool_point(&mut tool, p);
+            self.tool = if keep { tool } else { Tool::Select };
+            if !keep {
+                self.info("Comando:");
+            }
+            return;
+        }
         let mut keep = true;
         match &mut tool {
             Tool::Select => keep = false,
@@ -778,6 +786,7 @@ impl App {
                     *a = Some(p);
                 }
             }
+            _ => keep = false,
         }
         self.tool = if keep { tool } else { Tool::Select };
         if !keep {

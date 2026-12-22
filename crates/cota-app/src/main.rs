@@ -6,6 +6,7 @@ mod canvas;
 mod commands;
 mod dialogs;
 mod dwg;
+mod edit_tools;
 mod icons;
 mod paper;
 mod ribbon;

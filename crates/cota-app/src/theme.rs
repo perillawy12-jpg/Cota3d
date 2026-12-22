@@ -39,7 +39,10 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.active.bg_fill = ACCENT.linear_multiply(0.6);
-    ctx.set_visuals(v);
+    // siempre oscuro, aunque Windows esté en tema claro (si no, egui cambia a su estilo claro sin personalizar)
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    ctx.set_visuals_of(egui::Theme::Light, v);
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);

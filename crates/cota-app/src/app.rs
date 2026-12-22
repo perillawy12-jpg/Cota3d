@@ -35,6 +35,17 @@ pub enum Tool {
     PlaceProfileView(u64),
     PlaceSectionViews(u64),
     ZoomWindow(Option<P2>),
+    Rect(Vec<P2>),
+    Polygon { n: usize, inscribed: bool, center: Option<P2> },
+    Offset { dist: f64, src: Option<u64> },
+    Trim,
+    Extend,
+    Fillet { r: f64, first: Option<(u64, P2)> },
+    Break,
+    ArrayPolar { n: usize, total: f64 },
+    IdPoint,
+    Pan(Option<P2>),
+    WaterDrop,
 }
 
 impl Tool {
@@ -66,6 +77,17 @@ impl Tool {
             Tool::PlaceProfileView(_) => "Ubicar vista de perfil",
             Tool::PlaceSectionViews(_) => "Ubicar vistas de sección",
             Tool::ZoomWindow(_) => "Zoom ventana",
+            Tool::Rect(_) => "Rectángulo",
+            Tool::Polygon { .. } => "Polígono",
+            Tool::Offset { .. } => "Desfase",
+            Tool::Trim => "Recortar",
+            Tool::Extend => "Alargar",
+            Tool::Fillet { .. } => "Empalme",
+            Tool::Break => "Partir",
+            Tool::ArrayPolar { .. } => "Matriz polar",
+            Tool::IdPoint => "ID de punto",
+            Tool::Pan(_) => "Encuadre",
+            Tool::WaterDrop => "Gota de agua",
         }
     }
     pub fn prompt(&self) -> String {
@@ -98,6 +120,22 @@ impl Tool {
             Tool::PlaceSectionViews(_) => "Clic para ubicar las vistas de sección:".into(),
             Tool::ZoomWindow(None) => "Primera esquina:".into(),
             Tool::ZoomWindow(_) => "Esquina opuesta:".into(),
+            Tool::Rect(p) if p.is_empty() => "Precise la primera esquina:".into(),
+            Tool::Rect(_) => "Precise la esquina opuesta:".into(),
+            Tool::Polygon { center: None, n, .. } => format!("Polígono de {} lados: precise el centro:", n),
+            Tool::Polygon { inscribed, .. } => if *inscribed { "Precise un vértice (inscrito en el círculo):".into() } else { "Precise el punto medio de un lado (circunscrito):".into() },
+            Tool::Offset { src: None, dist } => format!("Desfase {:.3} m: designe el objeto (Enter termina):", dist),
+            Tool::Offset { .. } => "Precise el lado hacia donde desfasar:".into(),
+            Tool::Trim => "RECORTAR: designe la parte que quiere quitar (todo lo visible corta; Enter termina):".into(),
+            Tool::Extend => "ALARGAR: designe el extremo que quiere prolongar (Enter termina):".into(),
+            Tool::Fillet { first: None, r } => format!("EMPALME radio {:.3}: designe la primera línea:", r),
+            Tool::Fillet { .. } => "Designe la segunda línea:".into(),
+            Tool::Break => "PARTIR: designe el punto de corte sobre el objeto (Enter termina):".into(),
+            Tool::ArrayPolar { n, total } => format!("Matriz polar de {} elementos en {:.0}°: precise el centro:", n, total),
+            Tool::IdPoint => "Precise el punto:".into(),
+            Tool::Pan(None) => "ENCUADRE: punto base (también puede arrastrar con el botón central):".into(),
+            Tool::Pan(_) => "Segundo punto:".into(),
+            Tool::WaterDrop => "GOTA DE AGUA: clic sobre la superficie (Enter termina):".into(),
         }
     }
 }
@@ -110,7 +148,13 @@ pub enum Ribbon {
     Modificar,
     Analizar,
     Vista,
+    Gestionar,
     Salida,
+    Topografia,
+    Ferroviario,
+    Transparentes,
+    Express,
+    Ayuda,
 }
 
 pub struct ViewState {
@@ -1112,12 +1156,25 @@ impl App {
                     self.ribbon = match &z[8..] {
                         "analizar" => Ribbon::Analizar,
                         "salida" => Ribbon::Salida,
+                        "gestionar" => Ribbon::Gestionar,
+                        "topografia" => Ribbon::Topografia,
+                        "ferroviario" => Ribbon::Ferroviario,
+                        "transparentes" => Ribbon::Transparentes,
+                        "express" => Ribbon::Express,
+                        "ayuda" => Ribbon::Ayuda,
                         "insertar" => Ribbon::Insertar,
                         "modificar" => Ribbon::Modificar,
                         "vista" => Ribbon::Vista,
                         "anotar" => Ribbon::Anotar,
                         _ => Ribbon::Inicio,
                     };
+                }
+                z if z.starts_with("presentacion:") => {
+                    let i: usize = z[13..].parse().unwrap_or(0);
+                    if let Some(l) = self.doc.layouts.get(i) {
+                        self.active_layout = Some(l.id);
+                        self.paper_fit = true;
+                    }
                 }
                 z if z.starts_with("toolspace:") => self.toolspace_tab = z[10..].parse().unwrap_or(0),
                 "analisis" => {

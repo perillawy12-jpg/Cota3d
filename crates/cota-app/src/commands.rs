@@ -20,6 +20,15 @@ Dibujo
   ESCALA / SCALE (SC)       Escalar la selección (factor)
   SIMETRIA / MIRROR (MI)    Copia reflejada respecto a un eje
   BORRAR / ERASE (B, E)     Borrar la selección
+  RECTANGULO (REC), POLIGONO <lados> [I|C] (POL)
+  DESFASE <dist> (O)        Copia paralela (escriba otro número para cambiar la distancia)
+  RECORTAR (TR), ALARGAR (EX), EMPALME <radio> (F), PARTIR (BR)
+  UNIR (J), DESCOMPONER (X), MATRIZ <filas> <cols> <dx> <dy>, MATRIZPOLAR <n> [ángulo]
+  LISTAR (LI), ID, ENCUADRE (P), REGEN (RE), PURGAR (PU)
+
+Comandos transparentes (mientras se pide un punto)
+  'NE norte este · 'BD rumbo dist · 'ZD azimut dist · 'AD ángulo dist
+  'PD dist · 'SO abscisa desplaz · 'PN número · @dx,dy · @d<ang
   DIST (DI)                 Medir distancia
   AREA (AA)                 Medir área
   CAPA / LAYER (LA)         Administrador de capas
@@ -35,6 +44,13 @@ Topografía y superficies
   QUIEBRE / BREAKLINE               Línea de quiebre en la superficie
   CONTORNO / BOUNDARY               Contorno exterior
   COTAPUNTO / SPOT                  Cota y pendiente en un punto
+  GOTAAGUA                          Trayectoria del agua (máxima pendiente)
+  POLIGONAL                         Editor de poligonales (rumbos/azimuts, cierre, Bowditch)
+  FIGURAS [códigos]                 Une puntos por código de descripción (INI inicia, C cierra)
+
+Ferroviario
+  PERALTEFERRO <km/h> [trocha]      Peralte de equilibrio y aplicado por curva
+  RIELES [trocha]                   Líneas de riel izquierdo, eje y derecho
 
 Vías
   ALINEAMIENTO / ALIGNMENT (AL)     Alineamiento por PI (radio por defecto: ALINEAMIENTO <radio>)
@@ -81,6 +97,28 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("ROTAR", "RO, ROTATE", "Girar la selección"),
     ("ESCALA", "SC, SCALE", "Escalar la selección"),
     ("SIMETRIA", "MI, MIRROR", "Simetría de la selección"),
+    ("RECTANGULO", "REC, RECTANG", "Rectángulo por dos esquinas"),
+    ("POLIGONO", "POL, POLYGON", "Polígono regular: POLIGONO <lados> [I|C]"),
+    ("DESFASE", "O, OFFSET, EQUIDISTANCIA", "Copia paralela: DESFASE <distancia>"),
+    ("RECORTAR", "TR, TRIM", "Recortar contra lo que cruza"),
+    ("ALARGAR", "EX, EXTEND", "Alargar hasta el contorno más próximo"),
+    ("EMPALME", "F, FILLET", "Empalme de dos líneas: EMPALME <radio>"),
+    ("PARTIR", "BR, BREAK", "Partir un objeto en un punto"),
+    ("UNIR", "J, JOIN", "Unir líneas/polilíneas seleccionadas"),
+    ("DESCOMPONER", "X, EXPLODE", "Descomponer polilíneas seleccionadas"),
+    ("MATRIZ", "AR, ARRAYRECT", "Matriz rectangular: MATRIZ <filas> <columnas> <dx> <dy>"),
+    ("MATRIZPOLAR", "ARRAYPOLAR", "Matriz polar: MATRIZPOLAR <n> [ángulo]"),
+    ("LISTAR", "LI, LIST", "Propiedades de la selección"),
+    ("ID", "IDPUNTO", "Coordenadas de un punto"),
+    ("ENCUADRE", "P, PAN", "Encuadre (desplazar la vista)"),
+    ("REGEN", "RE, REGENERAR", "Regenerar la vista"),
+    ("PURGAR", "PU, PURGE", "Eliminar capas vacías"),
+    ("GOTAAGUA", "WATERDROP", "Trayectoria del agua sobre la superficie"),
+    ("POLIGONAL", "TRAVERSE", "Editor de poligonales con ajuste de Bowditch"),
+    ("FIGURAS", "FIGURES", "Líneas por código de descripción: FIGURAS [códigos]"),
+    ("PERALTEFERRO", "CANT", "Peralte ferroviario: PERALTEFERRO <km/h> [trocha mm]"),
+    ("RIELES", "RAILLINES", "Líneas de riel del alineamiento: RIELES [trocha mm]"),
+    ("COBERTURA", "", "Qué herramientas de Civil 3D tiene Cota 3D"),
     ("BORRAR", "B, E, ERASE", "Borrar la selección"),
     ("DIST", "DI", "Medir distancia"),
     ("AREA", "AA", "Medir área"),
@@ -138,7 +176,7 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
 
 /// Comandos que reciben argumentos en la misma línea: en ellos el espacio no ejecuta.
 pub fn takes_args(word: &str) -> bool {
-    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z" | "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT")
+    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z" | "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT" | "POLIGONO" | "POL" | "POLYGON" | "DESFASE" | "O" | "OFFSET" | "EMPALME" | "F" | "FILLET" | "MATRIZ" | "AR" | "ARRAYRECT" | "MATRIZPOLAR" | "ARRAYPOLAR" | "FIGURAS" | "FIGURES" | "PERALTEFERRO" | "CANT" | "RIELES" | "RAILLINES")
 }
 
 /// Sugerencias para lo escrito (por nombre o alias).
@@ -184,12 +222,23 @@ fn parse_coord(s: &str, last: Option<P2>) -> Option<P2> {
     None
 }
 
+fn prev_tool_point(t: &Tool) -> Option<P2> {
+    match t {
+        Tool::Line(p) | Tool::Polyline(p) | Tool::Alignment(p) | Tool::Distance(p) | Tool::Area(p) => p.len().checked_sub(2).map(|i| p[i]),
+        Tool::Breakline { pts, .. } | Tool::Boundary { pts, .. } => pts.len().checked_sub(2).map(|i| pts[i]),
+        _ => None,
+    }
+}
+
 fn last_tool_point(t: &Tool) -> Option<P2> {
     match t {
         Tool::Line(p) | Tool::Polyline(p) | Tool::Alignment(p) | Tool::Distance(p) | Tool::Area(p) | Tool::Dim(p) | Tool::Circle(p) | Tool::Arc(p) => p.last().copied(),
         Tool::Breakline { pts, .. } | Tool::Boundary { pts, .. } => pts.last().copied(),
         Tool::Move { base } | Tool::Copy { base } | Tool::Rotate { base } | Tool::Scale { base } => *base,
         Tool::Mirror(p) => p.last().copied(),
+        Tool::Rect(p) => p.last().copied(),
+        Tool::Polygon { center, .. } => *center,
+        Tool::Pan(a) => *a,
         _ => None,
     }
 }
@@ -241,6 +290,21 @@ pub fn run(app: &mut App, input: &str) {
                 app.tool = Tool::Select;
                 return;
             }
+            (Tool::Offset { src: None, .. }, Some(d)) if d > 0.0 => {
+                app.tool = Tool::Offset { dist: d, src: None };
+                app.info(format!("Distancia de desfase {:.3} m", d));
+                return;
+            }
+            (Tool::Fillet { first: None, .. }, Some(r)) if r >= 0.0 => {
+                app.tool = Tool::Fillet { r, first: None };
+                app.info(format!("Radio de empalme {:.3} m", r));
+                return;
+            }
+            (Tool::Polygon { center: None, inscribed, .. }, Some(n)) if n >= 3.0 => {
+                let ins = *inscribed;
+                app.tool = Tool::Polygon { n: n as usize, inscribed: ins, center: None };
+                return;
+            }
             (Tool::Rotate { base: Some(b) }, Some(a)) => {
                 let b = *b;
                 app.rotate_selection(b, a.to_radians());
@@ -249,6 +313,36 @@ pub fn run(app: &mut App, input: &str) {
             }
             _ => {}
         }
+        // comandos transparentes ('NE, 'BD, 'ZD, 'AD, 'PD, 'SO, 'PN)
+        let bare = raw.trim_start_matches('\'').to_uppercase();
+        if ["NE", "BD", "ZD", "AD", "PD", "SO", "PN", "@", "@<"].contains(&bare.as_str()) {
+            let hint = match bare.as_str() {
+                "NE" => "'NE norte este",
+                "BD" => "'BD rumbo distancia   (ej. 'BD N45-30-00E 25.4)",
+                "ZD" => "'ZD azimut distancia   (ej. 'ZD 123-27-30 18.2)",
+                "AD" => "'AD ángulo distancia (ángulo desde el tramo anterior, horario +)",
+                "PD" => "'PD distancia (sigue la dirección del tramo anterior)",
+                "SO" => "'SO abscisa desplazamiento   (ej. 'SO 0+120 -3.5; derecha +)",
+                "PN" => "'PN número de punto",
+                "@" => "@dx,dy  (coordenadas relativas al último punto)",
+                _ => "@distancia<ángulo  (polar relativa, ángulo antihorario desde el este)",
+            };
+            app.info(hint);
+            app.cmd = if bare.starts_with('@') { "@".into() } else { format!("'{} ", bare) };
+            return;
+        }
+        if raw.starts_with('\'') || ["NE ", "BD ", "ZD ", "AD ", "PD ", "SO ", "PN "].iter().any(|k| raw.to_uppercase().starts_with(k)) {
+            if let Some(r) = crate::edit_tools::transparent_point(app, raw, last_tool_point(&app.tool), prev_tool_point(&app.tool)) {
+                match r {
+                    Ok(p) => {
+                        app.log.push((crate::theme::MUTED, format!("> {}  →  E {:.3}  N {:.3}", raw, p.x, p.y)));
+                        app.tool_point(p);
+                    }
+                    Err(e) => app.warn(e),
+                }
+                return;
+            }
+        }
         if let Some(p) = parse_coord(raw, last_tool_point(&app.tool)) {
             app.log.push((crate::theme::MUTED, format!("> {}", raw)));
             app.tool_point(p);
@@ -256,6 +350,10 @@ pub fn run(app: &mut App, input: &str) {
         }
         // si no es coordenada, cancela la herramienta y ejecuta como comando
         app.finish_tool(false);
+    }
+    if raw.starts_with('\'') {
+        app.warn("Los comandos transparentes se usan mientras un comando pide un punto (p. ej. LINEA y luego 'BD N45E 20)");
+        return;
     }
     app.log.push((crate::theme::MUTED, format!("Comando: {}", raw)));
     if app.cmd_history.last().map(|l| l != raw).unwrap_or(true) {
@@ -332,7 +430,7 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
             Some(s) => app.set_tool(Tool::Boundary { surface: app.dialogs.surface_props.surface.unwrap_or(s), pts: vec![] }),
             None => app.warn("Primero cree una superficie"),
         },
-        "COTAPUNTO" | "SPOT" | "ID" => app.set_tool(Tool::SpotElevation),
+        "COTAPUNTO" | "SPOT" => app.set_tool(Tool::SpotElevation),
         "ALINEAMIENTO" | "ALIGNMENT" | "AL" => {
             if let Some(r) = arg_f(0) {
                 app.alignment_radius = r;
@@ -491,6 +589,60 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
             None => app.warn("No hay redes a presión"),
         },
         "AYUDA" | "HELP" | "?" => app.dialogs.report = Some(("Comandos de Cota 3D".into(), HELP.into())),
+        "COBERTURA" => app.dialogs.report = Some(("Cobertura frente a Civil 3D 2026".into(), COVERAGE.into())),
+        "RECTANGULO" | "REC" | "RECTANG" | "RECTANGLE" => app.set_tool(Tool::Rect(vec![])),
+        "POLIGONO" | "POL" | "POLYGON" => {
+            let n = arg_f(0).map(|v| v as usize).unwrap_or(6).max(3);
+            let ins = !args.get(1).map(|s| s.to_uppercase().starts_with('C')).unwrap_or(false);
+            app.set_tool(Tool::Polygon { n, inscribed: ins, center: None });
+        }
+        "DESFASE" | "O" | "OFFSET" | "EQUIDISTANCIA" => {
+            let d = arg_f(0).unwrap_or(1.0);
+            app.info(format!("Desfase {:.3} m (escriba otra distancia para cambiarla)", d));
+            app.set_tool(Tool::Offset { dist: d, src: None });
+        }
+        "RECORTAR" | "TR" | "TRIM" => app.set_tool(Tool::Trim),
+        "ALARGAR" | "EX" | "EXTEND" => app.set_tool(Tool::Extend),
+        "EMPALME" | "F" | "FILLET" => {
+            let r = arg_f(0).unwrap_or(0.0);
+            app.info(format!("Empalme con radio {:.3} m (escriba otro radio para cambiarlo)", r));
+            app.set_tool(Tool::Fillet { r, first: None });
+        }
+        "PARTIR" | "BR" | "BREAK" => app.set_tool(Tool::Break),
+        "UNIR" | "J" | "JOIN" => app.join_selection(),
+        "DESCOMPONER" | "X" | "EXPLODE" => app.explode_selection(),
+        "MATRIZ" | "AR" | "ARRAYRECT" | "ARRAY" => {
+            let (r, c) = (arg_f(0).unwrap_or(2.0) as usize, arg_f(1).unwrap_or(3.0) as usize);
+            let (dx, dy) = (arg_f(2).unwrap_or(10.0), arg_f(3).unwrap_or(10.0));
+            app.array_rect_selection(r, c, dx, dy);
+        }
+        "MATRIZPOLAR" | "ARRAYPOLAR" => {
+            if app.selection.is_empty() {
+                app.warn("Seleccione primero los objetos");
+            } else {
+                let n = arg_f(0).unwrap_or(6.0) as usize;
+                app.set_tool(Tool::ArrayPolar { n: n.max(2), total: arg_f(1).unwrap_or(360.0) });
+            }
+        }
+        "LISTAR" | "LI" | "LIST" => app.list_selection(),
+        "ID" | "IDPUNTO" => app.set_tool(Tool::IdPoint),
+        "ENCUADRE" | "P" | "PAN" => app.set_tool(Tool::Pan(None)),
+        "RE" | "REGENERAR" | "REGENALL" => {
+            app.changed();
+            app.info("Regenerado");
+        }
+        "PURGAR" | "PU" | "PURGE" => app.purge_layers(),
+        "GOTAAGUA" | "WATERDROP" => {
+            if app.doc.surfaces.is_empty() {
+                app.warn("No hay superficies");
+            } else {
+                app.set_tool(Tool::WaterDrop);
+            }
+        }
+        "POLIGONAL" | "TRAVERSE" => app.dialogs.traverse.open = true,
+        "FIGURAS" | "FIGURES" => app.make_figures(args),
+        "PERALTEFERRO" | "CANT" => app.rail_cant(arg_f(0).unwrap_or(80.0), arg_f(1).unwrap_or(1435.0)),
+        "RIELES" | "RAILLINES" => app.rail_lines(arg_f(0).unwrap_or(1435.0)),
         _ => return false,
     }
     true
@@ -570,6 +722,58 @@ mod flow_tests {
         a.selection = vec![ObjRef::Entity(id)];
         run(&mut a, "BORRAR");
         assert_eq!(a.doc.entities.len(), n - 1);
+    }
+
+    #[test]
+    fn f_edit_tools_and_transparent() {
+        let mut a = App::new();
+        a.view.scale = 10.0;
+        // rectángulo y desfase hacia adentro
+        run(&mut a, "REC");
+        run(&mut a, "0,0");
+        run(&mut a, "10,10");
+        assert!(matches!(&a.doc.entities[0].geom, Geometry::Polyline { pts, closed: true, .. } if pts.len() == 4));
+        run(&mut a, "DESFASE");
+        run(&mut a, "1");
+        a.tool_point(P2::new(10.0, 5.0));
+        a.tool_point(P2::new(5.0, 5.0));
+        a.finish_tool(false);
+        assert_eq!(a.doc.entities.len(), 2);
+        // línea con transparentes: 'NE, 'BD y 'PD
+        run(&mut a, "LINEA");
+        run(&mut a, "'NE 100 0");
+        run(&mut a, "'BD N90E 20");
+        run(&mut a, "'PD 5");
+        a.finish_tool(true);
+        let lines: Vec<_> = a.doc.entities.iter().filter_map(|e| if let Geometry::Line { a, b } = e.geom { Some((a, b)) } else { None }).collect();
+        assert_eq!(lines.len(), 2);
+        assert!((lines[0].0.y - 100.0).abs() < 1e-9 && (lines[0].1.x - 20.0).abs() < 1e-9, "{:?}", lines);
+        assert!((lines[1].1.x - 25.0).abs() < 1e-9);
+        // recortar la línea de 0 a 25 contra el rectángulo... (no cruza): crear un cruce
+        let cut_id = a.doc.add_entity(Geometry::Line { a: P2::new(10.0, 90.0).with_z(0.0), b: P2::new(10.0, 110.0).with_z(0.0) });
+        run(&mut a, "TR");
+        a.tool_point(P2::new(4.0, 100.0));
+        a.finish_tool(false);
+        let starts: Vec<f64> = a.doc.entities.iter().filter(|e| e.id != cut_id).filter_map(|e| if let Geometry::Line { a, .. } = e.geom { Some(a.x) } else { None }).collect();
+        assert!(starts.iter().any(|x| (x - 10.0).abs() < 1e-9), "{:?}", starts);
+        // unir y descomponer
+        let ids: Vec<u64> = a.doc.entities.iter().filter(|e| e.id != cut_id && matches!(e.geom, Geometry::Line { .. })).map(|e| e.id).collect();
+        a.selection = ids.iter().map(|i| ObjRef::Entity(*i)).collect();
+        run(&mut a, "UNIR");
+        assert!(a.doc.entities.iter().any(|e| matches!(&e.geom, Geometry::Polyline { pts, closed: false, .. } if pts.len() == 3)));
+        run(&mut a, "X");
+        // empalme de dos líneas a 90°
+        let l1 = a.doc.add_entity(Geometry::Line { a: P2::new(200.0, 0.0).with_z(0.0), b: P2::new(210.0, 0.0).with_z(0.0) });
+        let _l2 = a.doc.add_entity(Geometry::Line { a: P2::new(212.0, 2.0).with_z(0.0), b: P2::new(212.0, 10.0).with_z(0.0) });
+        run(&mut a, "EMPALME 2");
+        a.tool_point(P2::new(205.0, 0.0));
+        a.tool_point(P2::new(212.0, 6.0));
+        assert!(a.doc.entities.iter().any(|e| matches!(e.geom, Geometry::Arc { r, .. } if (r - 2.0).abs() < 1e-9)));
+        assert!(matches!(a.doc.entities.iter().find(|e| e.id == l1).unwrap().geom, Geometry::Line { b, .. } if (b.x - 210.0).abs() < 1e-9));
+        assert_eq!(a.tool, Tool::Select);
+        // transparentes sin comando activo avisan
+        run(&mut a, "'BD");
+        assert_eq!(a.tool, Tool::Select);
     }
 
     #[test]
@@ -742,3 +946,5 @@ mod typing_tests {
         assert_eq!(a.last_command, before);
     }
 }
+
+pub const COVERAGE: &str = include_str!("../../../replica/cinta-civil3d.md");
