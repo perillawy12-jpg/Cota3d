@@ -7,6 +7,7 @@ mod commands;
 mod dialogs;
 mod dwg;
 mod edit_tools;
+mod mcp;
 mod icons;
 mod paper;
 mod ribbon;
@@ -78,6 +79,10 @@ fn batch(args: &[String]) -> Option<i32> {
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "--mcp").unwrap_or(false) {
+        mcp::stdio_server();
+        return Ok(());
+    }
     if let Some(code) = batch(&args) {
         std::process::exit(code);
     }
@@ -96,6 +101,9 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             let mut a = app::App::new();
+            if std::env::var_os("COTA_SIN_MCP").is_none() {
+                a.mcp_rx = mcp::start_server(cc.egui_ctx.clone());
+            }
             match open.as_deref() {
                 Some("--ejemplo") | Some("--sample") => a.load_sample(),
                 Some(p) => a.open_path(std::path::PathBuf::from(p)),

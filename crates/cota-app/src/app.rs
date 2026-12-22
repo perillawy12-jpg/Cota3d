@@ -207,6 +207,15 @@ pub struct App {
     pub cmd_history: Vec<String>,
     pub job_rx: Option<std::sync::mpsc::Receiver<crate::dwg::Job>>,
     pub job_label: String,
+    pub job_stage: String,
+    /// Peticiones del conector MCP y respuesta pendiente de una captura de pantalla.
+    pub mcp_rx: Option<std::sync::mpsc::Receiver<crate::mcp::Request>>,
+    pub job_started: Option<std::time::Instant>,
+    pub job_cancel: Option<crate::dwg::Cancel>,
+    /// Vista previa de un DWG cargada: (documento anterior en JSON, revisión tras cargarla).
+    pub dwg_preview: Option<(String, u64)>,
+    /// Conversión definitiva que llegó cuando ya se había editado la vista previa.
+    pub dwg_pending: Option<(std::path::PathBuf, String, Vec<u8>)>,
     pub dwg_version: String,
     pub hist_idx: Option<usize>,
 }
@@ -257,6 +266,12 @@ impl App {
             cmd_history: vec![],
             job_rx: None,
             job_label: String::new(),
+            job_stage: String::new(),
+            mcp_rx: None,
+            job_started: None,
+            job_cancel: None,
+            dwg_preview: None,
+            dwg_pending: None,
             dwg_version: "2018".into(),
             hist_idx: None,
         };
@@ -428,12 +443,14 @@ impl App {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let label = conv.label();
-        self.job_label = format!("Abriendo {} con {}…", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), label);
+        self.job_label = format!("Abriendo {} con {}", path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), label);
+        self.job_stage = String::new();
+        self.job_started = Some(std::time::Instant::now());
+        self.dwg_preview = None;
         self.info(self.job_label.clone());
-        std::thread::spawn(move || {
-            let result = crate::dwg::dwg_to_dxf(&conv, &path);
-            let _ = tx.send(crate::dwg::Job::Opened { path, conv: label, result });
-        });
+        let cancel: crate::dwg::Cancel = Default::default();
+        self.job_cancel = Some(cancel.clone());
+        std::thread::spawn(move || crate::dwg::open_dwg_staged(conv, path, tx, cancel));
         self.job_rx = Some(rx);
     }
 
@@ -455,7 +472,10 @@ impl App {
         let dxf = self.doc.export_dxf(true);
         let (tx, rx) = std::sync::mpsc::channel();
         let label = conv.label();
-        self.job_label = format!("Guardando DWG {} con {}…", version, label);
+        self.job_label = format!("Guardando DWG {} con {}", version, label);
+        self.job_stage = String::new();
+        self.job_started = Some(std::time::Instant::now());
+        self.job_cancel = None;
         self.info(self.job_label.clone());
         std::thread::spawn(move || {
             let result = crate::dwg::dxf_to_dwg(&conv, &dxf, &dest, &version);
@@ -465,45 +485,169 @@ impl App {
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.job_rx else { return };
-        match rx.try_recv() {
-            Ok(job) => {
-                self.job_rx = None;
-                match job {
-                    crate::dwg::Job::Opened { path, conv, result } => match result {
-                        Ok(bytes) => {
-                            self.checkpoint();
-                            match self.doc.import_dxf(&bytes) {
-                                Ok(m) => {
-                                    self.info(format!("{} — {} (convertido con {})", path.display(), m, conv));
-                                    if self.path.is_none() && self.doc.points.is_empty() && self.doc.surfaces.is_empty() {
-                                        if let Some(stem) = path.file_stem() {
-                                            self.doc.name = stem.to_string_lossy().to_string();
-                                        }
-                                    }
-                                }
-                                Err(e) => self.error(e),
-                            }
-                            self.changed();
-                            self.zoom_extents();
-                        }
+        if self.poll_jobs_now() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// Procesa los mensajes de las conversiones DWG. Devuelve si sigue alguna en curso.
+    pub fn poll_jobs_now(&mut self) -> bool {
+        loop {
+            let Some(rx) = &self.job_rx else { return false };
+            match rx.try_recv() {
+                Ok(crate::dwg::Job::Stage(s)) => self.job_stage = s,
+                Ok(crate::dwg::Job::Opened { path, conv, result, final_ }) => {
+                    if final_ {
+                        self.job_rx = None;
+                        self.job_cancel = None;
+                    }
+                    match result {
+                        Ok(bytes) => self.load_dwg_dxf(&path, &conv, &bytes, final_),
+                        Err(e) if e.contains(crate::dwg::CANCELLED) => self.warn("Apertura del DWG cancelada"),
                         Err(e) => self.error(format!("No se pudo abrir el DWG: {e}")),
-                    },
-                    crate::dwg::Job::Saved { path, conv, result } => match result {
+                    }
+                }
+                Ok(crate::dwg::Job::Saved { path, conv, result }) => {
+                    self.job_rx = None;
+                    match result {
                         Ok(()) => self.info(format!("DWG guardado en {} (con {})", path.display(), conv)),
                         Err(e) => self.error(format!("No se pudo guardar el DWG: {e}")),
-                    },
+                    }
                 }
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(150)),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.job_rx = None;
-                self.error("La conversión DWG terminó inesperadamente");
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.job_rx = None;
+                    self.job_cancel = None;
+                    return false;
+                }
             }
         }
     }
 
+    /// Atiende las peticiones del conector MCP (en el hilo de la interfaz).
+    fn poll_mcp(&mut self, ctx: &egui::Context) {
+        let mut reqs = Vec::new();
+        if let Some(rx) = &self.mcp_rx {
+            while let Ok(r) = rx.try_recv() {
+                reqs.push(r);
+            }
+        }
+        for r in reqs {
+            if r.tool == "captura_pantalla" {
+                let reply = r.reply;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
+                    let b = crate::mcp::png_base64(&img);
+                    let _ = reply.send(Ok(vec![crate::mcp::Content::Image(b), crate::mcp::Content::Text(format!("Captura de la ventana de Cota 3D ({}×{} px)", img.resolution()[0], img.resolution()[1]))]));
+                })));
+                ctx.request_repaint();
+                continue;
+            }
+            let res = crate::mcp::call(self, &r.tool, &r.args);
+            let _ = r.reply.send(res);
+            ctx.request_repaint();
+        }
+    }
+
+    fn elapsed_text(&self) -> String {
+        let s = self.job_started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+
+    /// Carga la vista previa o la conversión definitiva de un DWG.
+    fn load_dwg_dxf(&mut self, path: &std::path::Path, conv: &str, bytes: &[u8], final_: bool) {
+        if final_ {
+            if let Some((pre, rev)) = self.dwg_preview.take() {
+                if self.rev != rev {
+                    // el usuario ya editó la vista previa: no se le pisa el trabajo
+                    self.dwg_pending = Some((path.to_path_buf(), conv.to_string(), bytes.to_vec()));
+                    self.dwg_preview = Some((pre, rev));
+                    self.warn("Ya están listos los objetos de Civil 3D del DWG. Escriba CARGARCIVIL para reemplazar la vista previa (se pierden los cambios hechos sobre ella).");
+                    return;
+                }
+                if let Ok(p) = Project::from_json(&pre) {
+                    self.doc = p;
+                }
+            } else {
+                self.checkpoint();
+            }
+        } else {
+            self.dwg_preview = Some((self.doc.to_json(), 0));
+            self.checkpoint();
+        }
+        let t = std::time::Instant::now();
+        match self.doc.import_dxf(bytes) {
+            Ok(m) => {
+                let when = self.elapsed_text();
+                if final_ {
+                    self.info(format!("{} — {} (convertido con {}, {} en total; lectura {:.1} s)", path.display(), m, conv, when, t.elapsed().as_secs_f32()));
+                } else {
+                    self.info(format!("Vista previa de {} en {}: {}. Los objetos de Civil 3D (superficies, ejes, etiquetas, perfiles) siguen convirtiéndose; puede navegar mientras tanto.", path.display(), when, m));
+                }
+                if self.path.is_none() && self.doc.points.is_empty() && self.doc.surfaces.is_empty() {
+                    if let Some(stem) = path.file_stem() {
+                        self.doc.name = stem.to_string_lossy().to_string();
+                    }
+                }
+            }
+            Err(e) => self.error(e),
+        }
+        self.changed();
+        self.zoom_extents();
+        if !final_ {
+            if let Some(p) = &mut self.dwg_preview {
+                p.1 = self.rev;
+            }
+        }
+    }
+
+    /// CARGARCIVIL: aplica la conversión definitiva que quedó pendiente.
+    pub fn apply_pending_dwg(&mut self) {
+        let Some((path, conv, bytes)) = self.dwg_pending.take() else {
+            self.warn("No hay ninguna conversión de DWG pendiente");
+            return;
+        };
+        if let Some((pre, _)) = self.dwg_preview.take() {
+            self.checkpoint();
+            if let Ok(p) = Project::from_json(&pre) {
+                self.doc = p;
+            }
+        }
+        self.dwg_preview = None;
+        self.load_dwg_dxf(&path, &conv, &bytes, true);
+    }
+
+    pub fn cancel_job(&mut self) {
+        if let Some(c) = &self.job_cancel {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.job_stage = "Cancelando…".into();
+        }
+    }
+
+    /// Zoom a la extensión. Si unos pocos objetos están muy lejos del resto (calcos de PDF, basura
+    /// fuera de coordenadas), encuadra lo principal y avisa; ZOOM TODO muestra la extensión completa.
     pub fn zoom_extents(&mut self) {
+        self.refresh_cache();
+        let mut b = BBox::empty();
+        for p in &self.prims {
+            b.merge(&p.bbox());
+        }
+        if b.is_empty() {
+            return;
+        }
+        if let Some(core) = robust_extents(&self.prims) {
+            let (cw, ch) = (core.width().max(1.0), core.height().max(1.0));
+            if b.width() > 20.0 * cw || b.height() > 20.0 * ch {
+                let outside = self.prims.iter().filter(|p| !p.bbox().intersects(&core)).count();
+                self.zoom_request = Some(core);
+                self.log.push((theme::WARN, format!("Hay {} objetos muy lejos del dibujo principal (extensión total {:.0} × {:.0} m). Se encuadró lo principal; ZOOM TODO muestra todo.", outside, b.width(), b.height())));
+                return;
+            }
+        }
+        self.zoom_request = Some(b);
+    }
+
+    /// ZOOM TODO: extensión completa, sin descartar objetos lejanos.
+    pub fn zoom_all(&mut self) {
         self.refresh_cache();
         let mut b = BBox::empty();
         for p in &self.prims {
@@ -1212,6 +1356,7 @@ impl eframe::App for App {
         self.shortcuts(&ctx);
         self.capture_typing(&ctx);
         self.poll_jobs(&ctx);
+        self.poll_mcp(&ctx);
         egui::Panel::top("titlebar").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| crate::ribbon::title_row(self, ui));
         egui::Panel::top("ribbon").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 4, right: 4, top: 2, bottom: 0 })).show(ui, |ui| crate::ribbon::show(self, ui));
         egui::Panel::bottom("status").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| self.status_bar(ui));
@@ -1226,16 +1371,67 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default().frame(egui::Frame::default().fill(theme::BG_CANVAS)).show(ui, |ui| crate::canvas::show(self, ui));
         if self.job_rx.is_some() {
-            egui::Area::new(egui::Id::unique("job_busy")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 170.0)).show(&ctx, |ui| {
+            let mut cancel = false;
+            let preview = self.dwg_preview.is_some();
+            egui::Area::new(egui::Id::unique("job_busy")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, if preview { 140.0 } else { 170.0 })).show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).fill(theme::PANEL_DARK).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(18.0));
-                        ui.label(RichText::new(&self.job_label).size(13.5));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("{}  ·  {}", self.job_label, self.elapsed_text())).size(13.5));
+                            if !self.job_stage.is_empty() {
+                                ui.label(RichText::new(&self.job_stage).size(12.0).color(theme::MUTED));
+                            }
+                            if preview {
+                                ui.label(RichText::new("Vista previa cargada: puede navegar el dibujo mientras termina.").size(12.0).color(theme::ACCENT));
+                            }
+                        });
+                        if self.job_cancel.is_some() && ui.button("Cancelar").clicked() {
+                            cancel = true;
+                        }
                     });
                 });
             });
+            if cancel {
+                self.cancel_job();
+            }
         }
         crate::dialogs::show_all(self, &ctx);
         crate::view3d::show(self, &ctx);
     }
+}
+
+/// Extensión de la parte principal del dibujo: percentiles 1–99 de los centros, ampliada al
+/// contenido que cae dentro de esa zona.
+fn robust_extents(prims: &[cota_core::cad::Prim]) -> Option<BBox> {
+    if prims.len() < 50 {
+        return None;
+    }
+    let step = (prims.len() / 20000).max(1);
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for p in prims.iter().step_by(step) {
+        let c = p.bbox().center();
+        if c.x.is_finite() && c.y.is_finite() {
+            xs.push(c.x);
+            ys.push(c.y);
+        }
+    }
+    if xs.len() < 20 {
+        return None;
+    }
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let q = |v: &[f64], f: f64| v[((v.len() - 1) as f64 * f) as usize];
+    let (x0, x1, y0, y1) = (q(&xs, 0.01), q(&xs, 0.99), q(&ys, 0.01), q(&ys, 0.99));
+    let (mx, my) = (((x1 - x0) * 0.5).max(1.0), ((y1 - y0) * 0.5).max(1.0));
+    let zone = BBox::from_points([P2::new(x0 - mx, y0 - my), P2::new(x1 + mx, y1 + my)]);
+    let mut b = BBox::empty();
+    for p in prims {
+        let pb = p.bbox();
+        if zone.contains(pb.center()) {
+            b.merge(&pb);
+        }
+    }
+    (!b.is_empty()).then_some(b)
 }

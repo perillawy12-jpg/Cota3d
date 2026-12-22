@@ -8,7 +8,13 @@
 //! El intercambio interno se hace en DXF, que Cota 3D lee y escribe de forma nativa.
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Señal para cancelar una conversión en curso (mata los procesos del convertidor).
+pub type Cancel = Arc<AtomicBool>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Converter {
@@ -115,7 +121,13 @@ fn work_dir() -> Result<PathBuf, String> {
     Ok(d)
 }
 
-fn run(mut cmd: Command, timeout: Duration) -> Result<(), String> {
+fn run(cmd: Command, timeout: Duration) -> Result<(), String> {
+    run_c(cmd, timeout, None)
+}
+
+fn run_c(mut cmd: Command, timeout: Duration, cancel: Option<&Cancel>) -> Result<(), String> {
+    // la salida del convertidor no debe mezclarse con la nuestra (rompería el protocolo MCP por stdio)
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -130,6 +142,11 @@ fn run(mut cmd: Command, timeout: Duration) -> Result<(), String> {
                 if t0.elapsed() > timeout {
                     let _ = child.kill();
                     return Err(format!("El convertidor no terminó en {} s", timeout.as_secs()));
+                }
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CANCELLED.into());
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -194,6 +211,183 @@ pub fn dwg_to_dxf(conv: &Converter, dwg: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+// ---------- caché de conversiones ----------
+
+fn cache_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Cota3D").join("cache_dwg")
+}
+
+/// Archivo de caché para un DWG: depende de la ruta, el tamaño y la fecha de modificación,
+/// así que si el DWG cambia se vuelve a convertir.
+pub fn cache_path(dwg: &Path) -> Option<PathBuf> {
+    let md = std::fs::metadata(dwg).ok()?;
+    let mt = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    let canon = std::fs::canonicalize(dwg).unwrap_or_else(|_| dwg.to_path_buf());
+    let key = format!("{}|{}|{}|v2", canon.display(), md.len(), mt);
+    // FNV-1a de 64 bits
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in key.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    Some(cache_dir().join(format!("{:016x}.dxf", h)))
+}
+
+fn cache_store(dwg: &Path, dxf: &Path) {
+    let Some(dest) = cache_path(dwg) else { return };
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::copy(dxf, &dest);
+    // conservar solo las 12 conversiones más recientes
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+        if v.len() > 12 {
+            v.sort();
+            for (_, p) in v.iter().take(v.len() - 12) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// ¿El DXF contiene objetos de Civil 3D o proxies sin convertir?
+fn has_civil_objects(dxf: &[u8]) -> bool {
+    let find = |pat: &[u8]| dxf.windows(pat.len()).any(|w| w == pat);
+    find(b"\nAECC_") || find(b"ACAD_PROXY_ENTITY")
+}
+
+/// Abre un DWG por etapas, enviando mensajes por `tx`:
+/// - si hay una conversión guardada en caché para ese archivo, la usa al instante;
+/// - con AutoCAD/Civil 3D lanza EN PARALELO un DXFOUT directo (vista previa rápida) y
+///   EXPORTTOAUTOCAD + DXFOUT (definitivo, con los objetos de Civil 3D). Si el dibujo no tiene
+///   objetos de Civil 3D, la vista previa ya es la definitiva y se cancela la otra conversión.
+pub fn open_dwg_staged(conv: Converter, path: PathBuf, tx: Sender<Job>, cancel: Cancel) {
+    let label = conv.label();
+    if let Some(c) = cache_path(&path).filter(|c| c.is_file()) {
+        let _ = tx.send(Job::Stage("Leyendo la conversión guardada…".into()));
+        let result = std::fs::read(&c).map_err(|e| e.to_string());
+        let _ = tx.send(Job::Opened { path, conv: format!("{} · caché", label), result, final_: true });
+        return;
+    }
+    let Converter::AutoCad { exe, .. } = &conv else {
+        let _ = tx.send(Job::Stage(format!("Convirtiendo con {}…", label)));
+        let result = dwg_to_dxf(&conv, &path);
+        if result.is_ok() {
+            if let (Some(c), Ok(b)) = (cache_path(&path), &result) {
+                let _ = std::fs::create_dir_all(cache_dir());
+                let _ = std::fs::write(c, b);
+            }
+        }
+        let _ = tx.send(Job::Opened { path, conv: label, result, final_: true });
+        return;
+    };
+    let dir = match work_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = tx.send(Job::Opened { path, conv: label, result: Err(e), final_: true });
+            return;
+        }
+    };
+    let (in_a, in_b) = (dir.join("rapido.dwg"), dir.join("completo.dwg"));
+    if let Err(e) = std::fs::copy(&path, &in_a).and_then(|_| std::fs::copy(&path, &in_b)) {
+        let _ = tx.send(Job::Opened { path: path.clone(), conv: label, result: Err(format!("No se pudo leer {}: {e}", path.display())), final_: true });
+        return;
+    }
+    let done_b: Cancel = Arc::new(AtomicBool::new(false));
+    let cancel_b: Cancel = Arc::new(AtomicBool::new(false));
+    // --- vista previa (hilo aparte)
+    let quick = {
+        let (exe, dir, tx, path, label, cancel, done_b, cancel_b) = (exe.clone(), dir.clone(), tx.clone(), path.clone(), label.clone(), cancel.clone(), done_b.clone(), cancel_b.clone());
+        std::thread::spawn(move || {
+            let out = dir.join("rapido.dxf");
+            let scr = match script(&dir, "rapido.scr", &["FILEDIA".into(), "0".into(), "_.DXFOUT".into(), format!("\"{}\"", out.display()), "_V".into(), "_2018".into(), "16".into(), "_.QUIT".into(), "_Y".into()]) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let mut c = Command::new(&exe);
+            c.arg("/i").arg(&in_a).arg("/s").arg(&scr);
+            let quit = Arc::new(AtomicBool::new(false));
+            let watcher = {
+                let (quit, cancel, done_b) = (quit.clone(), cancel.clone(), done_b.clone());
+                std::thread::spawn(move || loop {
+                    if cancel.load(Ordering::Relaxed) || done_b.load(Ordering::Relaxed) {
+                        quit.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if quit.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                })
+            };
+            let r = run_c(c, Duration::from_secs(3600), Some(&quit));
+            quit.store(true, Ordering::Relaxed);
+            let _ = watcher.join();
+            if r.is_err() || done_b.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let Ok(bytes) = std::fs::read(&out) else { return };
+            if !has_civil_objects(&bytes) {
+                // dibujo de AutoCAD puro: la vista previa ya es completa
+                cancel_b.store(true, Ordering::Relaxed);
+                cache_store(&path, &out);
+                let _ = tx.send(Job::Opened { path, conv: label, result: Ok(bytes), final_: true });
+            } else {
+                let _ = tx.send(Job::Opened { path, conv: label, result: Ok(bytes), final_: false });
+            }
+        })
+    };
+    // --- definitivo (este hilo)
+    let both = |a: &Cancel, b: &Cancel| -> Cancel {
+        let c: Cancel = Arc::new(AtomicBool::new(false));
+        let (a, b, c2) = (a.clone(), b.clone(), c.clone());
+        std::thread::spawn(move || loop {
+            if a.load(Ordering::Relaxed) || b.load(Ordering::Relaxed) {
+                c2.store(true, Ordering::Relaxed);
+                return;
+            }
+            if Arc::strong_count(&c2) == 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        c
+    };
+    let stop = both(&cancel, &cancel_b);
+    let _ = tx.send(Job::Stage("Convirtiendo los objetos de Civil 3D (EXPORTTOAUTOCAD)…".into()));
+    let exported = dir.join("exportado.dwg");
+    let result: Result<Vec<u8>, String> = (|| {
+        let scr1 = script(&dir, "a_export.scr", &["FILEDIA".into(), "0".into(), "-EXPORTTOAUTOCAD".into(), "".into(), format!("\"{}\"", exported.display()), "_.QUIT".into(), "_Y".into()])?;
+        let mut c1 = Command::new(exe);
+        c1.arg("/i").arg(&in_b).arg("/s").arg(&scr1);
+        run_c(c1, Duration::from_secs(7200), Some(&stop))?;
+        let src = if exported.is_file() && std::fs::metadata(&exported).map(|m| m.len() > 0).unwrap_or(false) { exported.clone() } else { in_b.clone() };
+        let _ = tx.send(Job::Stage("Escribiendo el DXF del dibujo convertido…".into()));
+        let out = dir.join("completo.dxf");
+        let scr2 = script(&dir, "a_dxf.scr", &["FILEDIA".into(), "0".into(), "_.DXFOUT".into(), format!("\"{}\"", out.display()), "_V".into(), "_2018".into(), "16".into(), "_.QUIT".into(), "_Y".into()])?;
+        let mut c2 = Command::new(exe);
+        c2.arg("/i").arg(&src).arg("/s").arg(&scr2);
+        run_c(c2, Duration::from_secs(3600), Some(&stop))?;
+        let b = std::fs::read(&out).map_err(|_| format!("{} no produjo el DXF (¿el DWG está dañado o protegido?)", label))?;
+        cache_store(&path, &out);
+        Ok(b)
+    })();
+    drop(stop);
+    if cancel_b.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+        // la vista previa resultó completa y ya se envió
+        let _ = quick.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    done_b.store(true, Ordering::Relaxed);
+    let _ = quick.join();
+    let _ = tx.send(Job::Opened { path, conv: label, result, final_: true });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Guarda un DXF (bytes) como DWG en la versión indicada (2018, 2013, 2010, 2007, 2004 o 2000).
 pub fn dxf_to_dwg(conv: &Converter, dxf: &[u8], dest: &Path, version: &str) -> Result<(), String> {
     let dir = work_dir()?;
@@ -239,8 +433,13 @@ pub const HOW_TO: &str = "Para abrir y guardar DWG, Cota 3D necesita uno de esto
 Mientras tanto puede usar DXF: Civil 3D y AutoCAD lo abren y guardan directamente.";
 
 /// Resultado de un trabajo en segundo plano.
+pub const CANCELLED: &str = "Cancelado por el usuario";
+
 pub enum Job {
-    Opened { path: PathBuf, conv: String, result: Result<Vec<u8>, String> },
+    /// `final_ = false`: vista previa rápida (sin objetos de Civil 3D); luego llega la definitiva.
+    Opened { path: PathBuf, conv: String, result: Result<Vec<u8>, String>, final_: bool },
+    /// Etapa actual, para mostrarla mientras se espera.
+    Stage(String),
     Saved { path: PathBuf, conv: String, result: Result<(), String> },
 }
 

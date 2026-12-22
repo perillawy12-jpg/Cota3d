@@ -119,6 +119,7 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("PERALTEFERRO", "CANT", "Peralte ferroviario: PERALTEFERRO <km/h> [trocha mm]"),
     ("RIELES", "RAILLINES", "Líneas de riel del alineamiento: RIELES [trocha mm]"),
     ("COBERTURA", "", "Qué herramientas de Civil 3D tiene Cota 3D"),
+    ("CARGARCIVIL", "", "Aplicar los objetos de Civil 3D de un DWG que terminó de convertirse"),
     ("BORRAR", "B, E, ERASE", "Borrar la selección"),
     ("DIST", "DI", "Medir distancia"),
     ("AREA", "AA", "Medir área"),
@@ -412,7 +413,8 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
         "ZOOM" | "Z" => match args.first().map(|s| s.to_uppercase()).as_deref() {
             Some("E") | Some("EXTENSION") | Some("EXTENTS") => app.zoom_extents(),
             Some("V") | Some("W") => app.set_tool(Tool::ZoomWindow(None)),
-            _ => app.info("ZOOM E = extensión, ZOOM V = ventana"),
+            Some("T") | Some("TODO") | Some("A") | Some("ALL") => app.zoom_all(),
+            _ => app.info("ZOOM E = extensión, ZOOM V = ventana, ZOOM T = todo (incluye objetos lejanos)"),
         },
         "ZE" => app.zoom_extents(),
         "ZW" | "ZV" => app.set_tool(Tool::ZoomWindow(None)),
@@ -589,6 +591,7 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
             None => app.warn("No hay redes a presión"),
         },
         "AYUDA" | "HELP" | "?" => app.dialogs.report = Some(("Comandos de Cota 3D".into(), HELP.into())),
+        "CARGARCIVIL" => app.apply_pending_dwg(),
         "COBERTURA" => app.dialogs.report = Some(("Cobertura frente a Civil 3D 2026".into(), COVERAGE.into())),
         "RECTANGULO" | "REC" | "RECTANG" | "RECTANGLE" => app.set_tool(Tool::Rect(vec![])),
         "POLIGONO" | "POL" | "POLYGON" => {
