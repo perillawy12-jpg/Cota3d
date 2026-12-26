@@ -260,12 +260,13 @@ impl PipeNetwork {
         let n = self.pipes.len() + 1;
         let (rf, rt) = (self.structure(from).map(|s| s.rim).unwrap_or(0.0), self.structure(to).map(|s| s.rim).unwrap_or(0.0));
         let cov = self.rules.min_cover;
+        let diameter = diameter.max(self.rules.min_diameter);
         self.pipes.push(Pipe {
             id,
             name: format!("T-{}", n),
             from,
             to,
-            diameter: diameter.max(self.rules.min_diameter),
+            diameter,
             material: "PVC".into(),
             manning_n: 0.010,
             inv_start: rf - cov - diameter,
@@ -293,25 +294,38 @@ impl PipeNetwork {
         }
     }
 
-    /// Orden de aguas arriba a aguas abajo (Kahn).
+    /// Tubo con sus dos estructuras presentes y distintas.
+    fn valid(&self, p: &Pipe) -> bool {
+        p.from != p.to && self.structure(p.from).is_some() && self.structure(p.to).is_some()
+    }
+
+    /// Orden de aguas arriba a aguas abajo (Kahn). Lo que está en un ciclo, o aguas abajo de uno, no aparece.
     fn topo_order(&self) -> Vec<u64> {
         let mut indeg: HashMap<u64, usize> = self.structures.iter().map(|s| (s.id, 0)).collect();
-        for p in &self.pipes {
+        let mut out: HashMap<u64, Vec<u64>> = HashMap::new();
+        for p in self.pipes.iter().filter(|p| self.valid(p)) {
             *indeg.entry(p.to).or_insert(0) += 1;
+            out.entry(p.from).or_default().push(p.to);
         }
         let mut q: VecDeque<u64> = self.structures.iter().filter(|s| indeg[&s.id] == 0).map(|s| s.id).collect();
         let mut order = Vec::new();
         while let Some(s) = q.pop_front() {
             order.push(s);
-            for p in self.pipes.iter().filter(|p| p.from == s) {
-                let e = indeg.get_mut(&p.to).unwrap();
+            for to in out.get(&s).into_iter().flatten() {
+                let e = indeg.get_mut(to).unwrap();
                 *e -= 1;
                 if *e == 0 {
-                    q.push_back(p.to);
+                    q.push_back(*to);
                 }
             }
         }
         order
+    }
+
+    /// Tubos cuyo caudal no se puede acumular porque están en un ciclo o aguas abajo de uno.
+    pub fn in_cycle(&self) -> std::collections::HashSet<u64> {
+        let ok: std::collections::HashSet<u64> = self.topo_order().into_iter().collect();
+        self.pipes.iter().filter(|p| self.valid(p) && !ok.contains(&p.from)).map(|p| p.id).collect()
     }
 
     /// Caudal de diseño acumulado por tubo (L/s).
@@ -325,7 +339,7 @@ impl PipeNetwork {
             let (ca, a) = area.get(&sid).copied().unwrap_or((0.0, 0.0));
             let (ca, a) = (ca + s.runoff_c * s.area_ha, a + s.area_ha);
             let rational = if self.rules.rain_intensity > 0.0 { rational_q(1.0, self.rules.rain_intensity, ca) } else { 0.0 };
-            let outs: Vec<&Pipe> = self.pipes.iter().filter(|p| p.from == sid).collect();
+            let outs: Vec<&Pipe> = self.pipes.iter().filter(|p| p.from == sid && self.valid(p)).collect();
             let k = outs.len().max(1) as f64;
             for p in outs {
                 let q = (incoming + rational) / k;
@@ -346,7 +360,7 @@ impl PipeNetwork {
         let mut lowest_in: HashMap<u64, f64> = HashMap::new();
         for sid in order {
             let s = self.structure(sid).unwrap().clone();
-            let out_ids: Vec<usize> = self.pipes.iter().enumerate().filter(|(_, p)| p.from == sid).map(|(i, _)| i).collect();
+            let out_ids: Vec<usize> = self.pipes.iter().enumerate().filter(|(_, p)| p.from == sid && self.valid(p)).map(|(i, _)| i).collect();
             for i in out_ids {
                 let len = self.pipe_length(&self.pipes[i]);
                 let to = self.structure(self.pipes[i].to).unwrap().clone();
@@ -363,6 +377,9 @@ impl PipeNetwork {
                     None => by_cover,
                 };
                 let end_cover = to.rim - rules.min_cover - d;
+                // si el terreno baja más de lo que permite la pendiente máxima, el tubo tiene que arrancar más
+                // hondo (pozo con caída); antes salía por encima del terreno
+                let start = start.min(end_cover + rules.max_slope * len);
                 let end = (start - rules.min_slope * len).min(end_cover).max(start - rules.max_slope * len);
                 p.inv_start = start;
                 p.inv_end = end;
@@ -398,6 +415,7 @@ impl PipeNetwork {
     /// Hidráulica y chequeo de reglas para todos los tubos.
     pub fn analyze(&self) -> Vec<PipeResult> {
         let flows = self.design_flows();
+        let cyc = self.in_cycle();
         let r = &self.rules;
         let mut out = Vec::new();
         for p in &self.pipes {
@@ -419,6 +437,17 @@ impl PipeNetwork {
                     res.velocity = v_full;
                     res.issues.push(format!("Sobrecargado: Q = {:.1} L/s > capacidad {:.1} L/s", q, q_full));
                 }
+            }
+            if !self.valid(p) {
+                res.issues.push("Tubo sin estructura en un extremo".into());
+                out.push(res);
+                continue;
+            }
+            if cyc.contains(&p.id) {
+                res.issues.push("La red tiene un ciclo aquí o aguas arriba: el caudal no se puede acumular (revise el sentido de los tubos)".into());
+            }
+            if self.pipes.iter().any(|u| u.to == p.from && u.diameter > p.diameter + 1e-9) {
+                res.issues.push("Diámetro menor que el del tubo que llega de aguas arriba".into());
             }
             let (sa, sb) = (self.structure(p.from), self.structure(p.to));
             res.cover_start = sa.map(|x| x.rim - p.inv_start - p.diameter).unwrap_or(0.0);
@@ -454,29 +483,55 @@ impl PipeNetwork {
         out
     }
 
-    /// Diseño automático de diámetros: el menor comercial que cumple capacidad y y/D.
+    /// Diseño automático de diámetros: el menor comercial que cumple capacidad y y/D, sin disminuir nunca
+    /// respecto a lo que llega de aguas arriba.
     pub fn size_pipes(&mut self, commercial: &[f64]) {
-        for _ in 0..3 {
-            let res = self.analyze();
-            for r in res {
-                let p = self.pipes.iter_mut().find(|p| p.id == r.pipe_id).unwrap();
-                if r.slope <= 0.0 {
-                    continue;
-                }
-                for &d in commercial {
-                    if d + 1e-9 < self.rules.min_diameter {
+        for _ in 0..4 {
+            let flows = self.design_flows();
+            for sid in self.topo_order() {
+                let arriving = self.pipes.iter().filter(|p| p.to == sid && self.valid(p)).map(|p| p.diameter).fold(self.rules.min_diameter, f64::max);
+                for i in 0..self.pipes.len() {
+                    if self.pipes[i].from != sid || !self.valid(&self.pipes[i]) {
                         continue;
                     }
-                    if let Some(yd) = depth_for_flow(d, p.manning_n, r.slope, r.q_design / 1000.0) {
-                        if yd <= self.rules.max_depth_ratio {
-                            p.diameter = d;
-                            break;
-                        }
+                    let p = &self.pipes[i];
+                    let len = self.pipe_length(p);
+                    let slope = if len > 0.0 { (p.inv_start - p.inv_end) / len } else { 0.0 };
+                    if slope <= 0.0 {
+                        continue;
+                    }
+                    let q = flows.get(&p.id).copied().unwrap_or(0.0) / 1000.0;
+                    let fits = |d: f64| depth_for_flow(d, p.manning_n, slope, q).map(|y| y <= self.rules.max_depth_ratio).unwrap_or(false);
+                    let mut opts: Vec<f64> = commercial.iter().copied().filter(|d| *d + 1e-9 >= arriving).collect();
+                    opts.sort_by(|a, b| a.total_cmp(b));
+                    // si ninguno alcanza queda el mayor y `analyze` lo reporta como sobrecargado
+                    if let Some(d) = opts.iter().copied().find(|d| fits(*d)).or_else(|| opts.last().copied()) {
+                        self.pipes[i].diameter = d;
                     }
                 }
             }
             self.auto_inverts();
         }
+    }
+
+    /// Cobertura en todo el recorrido contra el terreno, no solo en los pozos (una vaguada en medio del
+    /// tramo puede dejar el tubo al aire). Devuelve (tubo, cobertura mínima, distancia desde el inicio).
+    pub fn cover_along(&self, tin: &Tin) -> Vec<(u64, f64, f64)> {
+        let mut out = Vec::new();
+        for p in &self.pipes {
+            let (Some(a), Some(b)) = (self.structure(p.from), self.structure(p.to)) else { continue };
+            let l = a.p.dist(b.p);
+            let worst = tin
+                .cut(a.p, b.p)
+                .into_iter()
+                .flatten()
+                .map(|(s, z)| (z - (p.inv_start + (p.inv_end - p.inv_start) * s / l + p.diameter), s))
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+            if let Some((c, s)) = worst {
+                out.push((p.id, c, s));
+            }
+        }
+        out
     }
 
     pub fn report(&self) -> String {
@@ -624,6 +679,69 @@ pub fn hazen_hf(q: f64, l: f64, d: f64, c: f64) -> f64 {
     10.67 * l * q.abs().powf(1.852) / (c.powf(1.852) * d.powf(4.87))
 }
 
+/// Matriz simétrica definida positiva guardada por perfil (skyline), resuelta por Cholesky.
+struct Skyline {
+    first: Vec<usize>,
+    rows: Vec<Vec<f64>>,
+}
+impl Skyline {
+    fn new(n: usize, pairs: impl Iterator<Item = (usize, usize)>) -> Self {
+        let mut first: Vec<usize> = (0..n).collect();
+        for (a, b) in pairs {
+            if a != usize::MAX && b != usize::MAX {
+                let (lo, hi) = (a.min(b), a.max(b));
+                first[hi] = first[hi].min(lo);
+            }
+        }
+        let rows = (0..n).map(|i| vec![0.0; i - first[i] + 1]).collect();
+        Skyline { first, rows }
+    }
+    fn add(&mut self, i: usize, j: usize, v: f64) {
+        let f = self.first[i];
+        self.rows[i][j - f] += v;
+    }
+    fn solve(&mut self, b: &mut [f64]) -> bool {
+        let n = self.rows.len();
+        for i in 0..n {
+            let fi = self.first[i];
+            for j in fi..=i {
+                let fj = self.first[j];
+                let k0 = fi.max(fj);
+                let (head, tail) = self.rows.split_at_mut(i);
+                let ri = &mut tail[0];
+                let s: f64 = if j == i {
+                    (k0..j).map(|k| ri[k - fi] * ri[k - fi]).sum()
+                } else {
+                    let rj = &head[j];
+                    (k0..j).map(|k| ri[k - fi] * rj[k - fj]).sum()
+                };
+                let v = ri[j - fi] - s;
+                if j == i {
+                    if !(v > 0.0) {
+                        return false;
+                    }
+                    ri[j - fi] = v.sqrt();
+                } else {
+                    ri[j - fi] = v / head[j][j - fj];
+                }
+            }
+        }
+        for i in 0..n {
+            let f = self.first[i];
+            let s: f64 = (f..i).map(|k| self.rows[i][k - f] * b[k]).sum();
+            b[i] = (b[i] - s) / self.rows[i][i - f];
+        }
+        for i in (0..n).rev() {
+            let f = self.first[i];
+            b[i] /= self.rows[i][i - f];
+            for k in f..i {
+                b[k] -= self.rows[i][k - f] * b[i];
+            }
+        }
+        b.iter().all(|v| v.is_finite())
+    }
+}
+
 impl PressureNetwork {
     pub fn new(id: u64, name: &str) -> Self {
         PressureNetwork {
@@ -690,14 +808,10 @@ impl PressureNetwork {
             let za = self.centerline_z(a, p.diameter);
             let zb = self.centerline_z(b, p.diameter);
             let l = a.p.dist(b.p);
-            let n = ((l / 2.0).ceil() as usize).max(1);
             let mut worst = f64::INFINITY;
-            for k in 0..=n {
-                let t = k as f64 / n as f64;
-                if let Some(g) = tin.elevation_at(a.p.lerp(b.p, t)) {
-                    let top = za + (zb - za) * t + p.diameter / 2.0;
-                    worst = worst.min(g - top);
-                }
+            for (s, g) in tin.cut(a.p, b.p).into_iter().flatten() {
+                let top = za + (zb - za) * s / l + p.diameter / 2.0;
+                worst = worst.min(g - top);
             }
             if worst.is_finite() && worst + 1e-6 < self.cover {
                 w.push(format!("{}: cobertura mínima {:.2} m < {:.2} m", p.name, worst, self.cover));
@@ -706,66 +820,133 @@ impl PressureNetwork {
         w
     }
 
-    /// Análisis en red ramificada desde la fuente: caudales acumulados, pérdidas y presiones.
+    /// Análisis hidráulico de la red completa: mallas, ramales y varias fuentes (método del gradiente,
+    /// el mismo planteamiento de EPANET, con pérdidas de Hazen-Williams).
+    /// El caudal es positivo en el sentido «desde → hasta» con que se dibujó el tubo.
     pub fn analyze(&self) -> PressureResult {
+        const N: f64 = 1.852;
         let mut res = PressureResult::default();
-        let Some(src) = self.nodes.iter().find(|n| n.kind == FittingKind::Source) else {
+        let sources: Vec<&PressureNode> = self.nodes.iter().filter(|n| n.kind == FittingKind::Source).collect();
+        if sources.is_empty() {
             res.issues.push("La red no tiene fuente (tanque o conexión)".into());
             return res;
-        };
-        // árbol BFS desde la fuente
-        let mut parent: HashMap<u64, (u64, u64)> = HashMap::new(); // node -> (parent node, pipe)
-        let mut order = vec![src.id];
-        let mut q = VecDeque::from([src.id]);
-        while let Some(n) = q.pop_front() {
-            for p in &self.pipes {
-                let other = if p.from == n { p.to } else if p.to == n { p.from } else { continue };
-                if other == src.id || parent.contains_key(&other) {
-                    continue;
+        }
+        let pos: HashMap<u64, usize> = self.nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect();
+        // tubos utilizables: (índice, desde, hasta, K) con hf = K·Q^1.852
+        let mut links: Vec<(usize, usize, usize, f64)> = Vec::new();
+        for (i, p) in self.pipes.iter().enumerate() {
+            match (pos.get(&p.from), pos.get(&p.to)) {
+                (Some(&a), Some(&b)) if a != b && p.diameter > 0.0 && p.hazen_c > 0.0 => {
+                    links.push((i, a, b, hazen_hf(1.0, self.pipe_len(p).max(0.01), p.diameter, p.hazen_c)));
                 }
-                parent.insert(other, (n, p.id));
-                order.push(other);
-                q.push_back(other);
+                _ => res.issues.push(format!("{}: tubo sin nudos, sin diámetro o sin coeficiente; no entra al cálculo", p.name)),
             }
         }
-        if order.len() < self.nodes.len() {
-            res.issues.push(format!("{} nudos no están conectados a la fuente", self.nodes.len() - order.len()));
+        let mut adj: Vec<Vec<(usize, usize)>> = vec![vec![]; self.nodes.len()];
+        for (l, (_, a, b, _)) in links.iter().enumerate() {
+            adj[*a].push((*b, l));
+            adj[*b].push((*a, l));
         }
-        // caudales acumulados (de las hojas hacia la fuente)
-        let mut acc: HashMap<u64, f64> = self.nodes.iter().map(|n| (n.id, if n.kind == FittingKind::Source { 0.0 } else { n.demand })).collect();
-        let mut pipe_q: HashMap<u64, f64> = HashMap::new();
-        for n in order.iter().rev() {
-            if let Some(&(par, pid)) = parent.get(n) {
-                let qn = acc[n];
-                pipe_q.insert(pid, qn);
-                *acc.get_mut(&par).unwrap() += qn;
-            }
-        }
-        let mut hgl: HashMap<u64, f64> = HashMap::new();
-        hgl.insert(src.id, src.head);
-        for n in &order {
-            if let Some(&(par, pid)) = parent.get(n) {
-                let p = self.pipes.iter().find(|p| p.id == pid).unwrap();
-                let qls = pipe_q[&pid];
-                let hf = hazen_hf(qls / 1000.0, self.pipe_len(p), p.diameter, p.hazen_c);
-                let v = qls / 1000.0 / (PI * p.diameter * p.diameter / 4.0);
-                res.pipe_flows.push((pid, qls, v, hf));
-                hgl.insert(*n, hgl[&par] - hf);
-                if v > 3.0 {
-                    res.issues.push(format!("{}: velocidad {:.2} m/s alta", p.name, v));
+        // nudos alcanzables desde alguna fuente, en orden BFS (reduce el ancho de banda de la matriz)
+        let mut order: Vec<usize> = Vec::new();
+        let mut reach = vec![false; self.nodes.len()];
+        let mut q: VecDeque<usize> = sources.iter().map(|s| pos[&s.id]).collect();
+        q.iter().for_each(|i| reach[*i] = true);
+        while let Some(i) = q.pop_front() {
+            order.push(i);
+            for (j, _) in &adj[i] {
+                if !reach[*j] {
+                    reach[*j] = true;
+                    q.push_back(*j);
                 }
             }
         }
-        for n in &self.nodes {
-            if let Some(h) = hgl.get(&n.id) {
-                let pr = h - n.ground;
-                res.node_pressure.push((n.id, *h, pr));
-                if n.kind != FittingKind::Source {
-                    if pr < self.min_pressure {
-                        res.issues.push(format!("{}: presión {:.1} m.c.a. menor que {:.0}", n.name, pr, self.min_pressure));
-                    } else if pr > self.max_pressure {
-                        res.issues.push(format!("{}: presión {:.1} m.c.a. mayor que {:.0}", n.name, pr, self.max_pressure));
+        let missing: Vec<&str> = self.nodes.iter().enumerate().filter(|(i, _)| !reach[*i]).map(|(_, n)| n.name.as_str()).collect();
+        if !missing.is_empty() {
+            res.issues.push(format!("{} nudos no están conectados a la fuente: {}", missing.len(), missing.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
+        }
+        links.retain(|l| reach[l.1]);
+        let is_src: Vec<bool> = self.nodes.iter().map(|n| n.kind == FittingKind::Source).collect();
+        let mut row = vec![usize::MAX; self.nodes.len()];
+        let mut unknowns = Vec::new();
+        for i in &order {
+            if !is_src[*i] {
+                row[*i] = unknowns.len();
+                unknowns.push(*i);
+            }
+        }
+        let mut head: Vec<f64> = self.nodes.iter().map(|n| n.head).collect();
+        let mut flow: Vec<f64> = links.iter().map(|l| 0.3 * PI * self.pipes[l.0].diameter.powi(2) / 4.0).collect(); // 0.3 m/s inicial
+        let mut converged = unknowns.is_empty();
+        for _ in 0..200 {
+            if unknowns.is_empty() {
+                break;
+            }
+            let mut m = Skyline::new(unknowns.len(), links.iter().map(|l| (row[l.1], row[l.2])));
+            let mut rhs: Vec<f64> = unknowns.iter().map(|i| -self.nodes[*i].demand / 1000.0).collect();
+            let coef: Vec<f64> = links.iter().zip(&flow).map(|(l, q)| 1.0 / (N * l.3 * q.abs().powf(N - 1.0)).max(1e-7)).collect();
+            for (k, (_, a, b, _)) in links.iter().enumerate() {
+                let (p, c) = (coef[k], flow[k] - coef[k] * links[k].3 * flow[k] * flow[k].abs().powf(N - 1.0));
+                let (ra, rb) = (row[*a], row[*b]);
+                if ra != usize::MAX {
+                    m.add(ra, ra, p);
+                    rhs[ra] -= c;
+                    if rb == usize::MAX {
+                        rhs[ra] += p * head[*b];
                     }
+                }
+                if rb != usize::MAX {
+                    m.add(rb, rb, p);
+                    rhs[rb] += c;
+                    if ra == usize::MAX {
+                        rhs[rb] += p * head[*a];
+                    }
+                }
+                if ra != usize::MAX && rb != usize::MAX {
+                    m.add(ra.max(rb), ra.min(rb), -p);
+                }
+            }
+            if !m.solve(&mut rhs) {
+                break;
+            }
+            for (r, i) in unknowns.iter().enumerate() {
+                head[*i] = rhs[r];
+            }
+            let (mut dq, mut sq) = (0.0, 0.0);
+            for (k, (_, a, b, kk)) in links.iter().enumerate() {
+                let q0 = flow[k];
+                let q1 = q0 - coef[k] * kk * q0 * q0.abs().powf(N - 1.0) + coef[k] * (head[*a] - head[*b]);
+                dq += (q1 - q0).abs();
+                sq += q1.abs();
+                flow[k] = q1;
+            }
+            if dq <= 1e-9 * sq.max(1e-9) || dq < 1e-12 {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            res.issues.push("El cálculo hidráulico no convergió: los resultados no son confiables".into());
+        }
+        for (k, (i, _, _, kk)) in links.iter().enumerate() {
+            let p = &self.pipes[*i];
+            let q = flow[k];
+            let v = q.abs() / (PI * p.diameter * p.diameter / 4.0);
+            res.pipe_flows.push((p.id, q * 1000.0, v, kk * q.abs().powf(N)));
+            if v > 3.0 {
+                res.issues.push(format!("{}: velocidad {:.2} m/s alta", p.name, v));
+            }
+        }
+        for (i, n) in self.nodes.iter().enumerate().filter(|(i, _)| reach[*i]) {
+            let pr = head[i] - n.ground;
+            res.node_pressure.push((n.id, head[i], pr));
+            if n.kind != FittingKind::Source {
+                if pr < 0.0 {
+                    res.issues.push(format!("{}: presión negativa ({:.1} m.c.a.): la red no puede entregar esa demanda", n.name, pr));
+                } else if pr < self.min_pressure {
+                    res.issues.push(format!("{}: presión {:.1} m.c.a. menor que {:.0}", n.name, pr, self.min_pressure));
+                } else if pr > self.max_pressure {
+                    res.issues.push(format!("{}: presión {:.1} m.c.a. mayor que {:.0}", n.name, pr, self.max_pressure));
                 }
             }
         }
@@ -818,17 +999,7 @@ pub fn interferences(g: &PipeNetwork, pn: &PressureNetwork, clearance: f64) -> V
             let (Some(c), Some(d)) = (pn.node(pp.from), pn.node(pp.to)) else { continue };
             let pc = P3::new(c.p.x, c.p.y, pn.centerline_z(c, pp.diameter));
             let pd = P3::new(d.p.x, d.p.y, pn.centerline_z(d, pp.diameter));
-            let mut best = f64::INFINITY;
-            let n = 40;
-            for i in 0..=n {
-                let t = i as f64 / n as f64;
-                let p = P3::new(ga.x + (gb.x - ga.x) * t, ga.y + (gb.y - ga.y) * t, ga.z + (gb.z - ga.z) * t);
-                for j in 0..=n {
-                    let u = j as f64 / n as f64;
-                    let q = P3::new(pc.x + (pd.x - pc.x) * u, pc.y + (pd.y - pc.y) * u, pc.z + (pd.z - pc.z) * u);
-                    best = best.min(p.dist(q));
-                }
-            }
+            let best = crate::geom::seg_seg_dist3(ga, gb, pc, pd);
             let free = best - gp.diameter / 2.0 - pp.diameter / 2.0;
             if free < clearance {
                 out.push(format!("{} ({}) y {} ({}): distancia libre {:.2} m < {:.2} m", gp.name, g.name, pp.name, pn.name, free, clearance));

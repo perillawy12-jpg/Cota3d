@@ -25,6 +25,9 @@ pub struct SampleLineGroup {
 pub struct Section {
     pub station: f64,
     pub ground: Vec<(f64, f64)>,
+    /// Tramos (desplazamientos) sin superficie de terreno: no se dibujan ni cubican.
+    #[serde(default)]
+    pub gaps: Vec<(f64, f64)>,
     pub design: Vec<(f64, f64)>,
     pub cut_area: f64,
     pub fill_area: f64,
@@ -58,47 +61,37 @@ impl SampleLineGroup {
         if stations.is_empty() {
             let mut s = al.start_station;
             let e = al.end_station();
+            let step = self.interval.max(1.0).max((e - s) / 20_000.0);
             while s < e {
                 stations.push(s);
-                s += self.interval.max(1.0);
+                s += step;
             }
             stations.push(e);
         }
         self.sections.clear();
         for st in stations {
-            let mut g = Vec::new();
-            if let Some(t) = ground {
-                let n = 60;
-                for k in 0..=n {
-                    let off = -self.left_width + (self.left_width + self.right_width) * k as f64 / n as f64;
-                    if let Some((p, _)) = al.point_at(st, off) {
-                        if let Some(z) = t.elevation_at(p) {
-                            g.push((off, z));
-                        }
-                    }
-                }
+            // corte exacto por la TIN: un punto en cada arista cruzada, así ningún quiebre se pierde
+            let mut runs: Vec<Vec<(f64, f64)>> = Vec::new();
+            if let (Some(t), Some((a, _)), Some((b, _))) = (ground, al.point_at(st, -self.left_width), al.point_at(st, self.right_width)) {
+                runs = t.cut(a, b);
+                runs.iter_mut().flatten().for_each(|p| p.0 -= self.left_width);
             }
             let design: Vec<(f64, f64)> = corridor
                 .and_then(|c| c.sections.iter().find(|s| (s.station - st).abs() < 0.01))
                 .map(|s| s.pts.iter().map(|p| (p.off, p.z)).collect())
                 .unwrap_or_default();
-            // también muestrear el terreno en los quiebres del diseño
-            if let Some(t) = ground {
-                for (off, _) in &design {
-                    if let Some((p, _)) = al.point_at(st, *off) {
-                        if let Some(z) = t.elevation_at(p) {
-                            g.push((*off, z));
-                        }
-                    }
-                }
-                g.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                g.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-4);
-            }
             let mut d = design.clone();
-            d.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            d.sort_by(|a, b| a.0.total_cmp(&b.0));
             // relleno = diseño sobre terreno; corte = terreno sobre diseño
-            let (fill, cut) = if d.len() >= 2 && g.len() >= 2 { area_between(&d, &g) } else { (0.0, 0.0) };
-            self.sections.push(Section { station: st, ground: g, design: d, cut_area: cut, fill_area: fill });
+            let (mut fill, mut cut) = (0.0, 0.0);
+            for r in &runs {
+                let (f, c) = area_between(&d, r);
+                fill += f;
+                cut += c;
+            }
+            let gaps = runs.windows(2).map(|w| (w[0][w[0].len() - 1].0, w[1][0].0)).collect();
+            let g: Vec<(f64, f64)> = runs.into_iter().flatten().collect();
+            self.sections.push(Section { station: st, ground: g, gaps, design: d, cut_area: cut, fill_area: fill });
         }
     }
 
@@ -146,7 +139,7 @@ mod tests {
 
     #[test]
     fn average_end_area() {
-        let mk = |st: f64, c: f64, f: f64| Section { station: st, ground: vec![], design: vec![], cut_area: c, fill_area: f };
+        let mk = |st: f64, c: f64, f: f64| Section { station: st, ground: vec![], gaps: vec![], design: vec![], cut_area: c, fill_area: f };
         let g = SampleLineGroup {
             id: 1,
             name: "S".into(),

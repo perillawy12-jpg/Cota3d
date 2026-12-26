@@ -114,6 +114,26 @@ pub struct Corridor {
     pub frequency: f64,
     pub sections: Vec<CorridorSection>,
     pub warnings: Vec<String>,
+    /// Peralte aplicado a carriles y bermas (None = bombeo normal en todo el eje).
+    #[serde(default)]
+    pub superelevation: Option<crate::peralte::Superelevation>,
+}
+
+/// Cambia las pendientes de un lado según el peralte. `s` es la pendiente del carril hacia afuera.
+fn with_superelevation(subs: &[Subassembly], s: f64, crown: f64) -> Vec<Subassembly> {
+    subs.iter()
+        .cloned()
+        .map(|mut x| {
+            match &mut x {
+                Subassembly::Lane { slope, .. } => *slope = s,
+                // lado bajo: la berma acompaña a la calzada si esta es más inclinada; lado alto: conserva su
+                // pendiente con un quiebre máximo de 8 %
+                Subassembly::Shoulder { slope, .. } => *slope = if s < -crown { slope.min(s) } else { slope.max(s - 0.08) },
+                _ => {}
+            }
+            x
+        })
+        .collect()
 }
 
 /// Construye un lado de la sección. `dir` = +1 derecha, -1 izquierda.
@@ -178,12 +198,12 @@ pub fn build_side(
                 let s = if cut { 1.0 / cut_slope.max(1e-6) } else { -1.0 / fill_slope.max(1e-6) };
                 // f(d) = cota del talud - cota del terreno; buscar el cambio de signo
                 let f = |d: f64| -> Option<f64> { ground((off + d) * dir).map(|g| z + s * d - g) };
-                let step = 0.5;
+                let step: f64 = 0.5;
                 let mut d0 = 0.0;
                 let mut f0 = z - g0;
                 let mut found = None;
-                let mut d = step;
-                while d <= max_width {
+                let mut d = step.min(max_width);
+                while max_width > 0.0 {
                     match f(d) {
                         Some(f1) => {
                             if f0 == 0.0 || (f0 < 0.0) != (f1 < 0.0) {
@@ -207,7 +227,11 @@ pub fn build_side(
                         }
                         None => break,
                     }
-                    d += step;
+                    // el último paso llega justo al ancho máximo
+                    if d >= max_width {
+                        break;
+                    }
+                    d = (d + step).min(max_width);
                 }
                 match found {
                     Some(dd) => {
@@ -235,16 +259,23 @@ impl Corridor {
         let s0 = self.start.max(al.start_station).max(ps0);
         let s1 = self.end.min(al.end_station()).min(ps1);
         let mut v = vec![s0, s1];
-        let f = self.frequency.max(1.0);
+        // con ejes desmesurados (una escala mal puesta) la frecuencia se abre en vez de agotar la memoria
+        let f = self.frequency.max(1.0).max((s1 - s0) / 20_000.0);
+        if !f.is_finite() {
+            return vec![];
+        }
         let mut s = (s0 / f).ceil() * f;
         while s < s1 {
             v.push(s);
             s += f;
         }
         for c in al.curve_table() {
-            for x in [c.sta_pc, c.sta_pt, c.sta_pc + c.length / 2.0] {
+            for x in [c.sta_te, c.sta_pc, c.sta_pt, c.sta_et, c.sta_pc + c.length / 2.0] {
                 v.push(x);
             }
+        }
+        if let Some(se) = &self.superelevation {
+            v.extend(se.key_stations());
         }
         if let crate::profile::ProfileKind::Layout { pvis } = &pr.kind {
             for p in pvis {
@@ -267,8 +298,15 @@ impl Corridor {
                 let (p, _) = al.point_at(st, off)?;
                 t.elevation_at(p)
             };
-            let (r, wr) = build_side(&asm.right, z0, 1.0, &g, "D");
-            let (l, wl) = build_side(&asm.left, z0, -1.0, &g, "I");
+            let (left, right) = match &self.superelevation {
+                Some(se) => {
+                    let (sl, sr) = se.slopes(st);
+                    (with_superelevation(&asm.left, sl, se.crown), with_superelevation(&asm.right, sr, se.crown))
+                }
+                None => (asm.left.clone(), asm.right.clone()),
+            };
+            let (r, wr) = build_side(&right, z0, 1.0, &g, "D");
+            let (l, wl) = build_side(&left, z0, -1.0, &g, "I");
             for (w, side) in [(wr, "derecho"), (wl, "izquierdo")] {
                 if let Some(w) = w {
                     if self.warnings.len() < 50 {

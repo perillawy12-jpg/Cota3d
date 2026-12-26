@@ -5,6 +5,59 @@ use crate::cad::{arc_points, Geometry};
 use crate::geom::{seg_intersect, P2, P3};
 use std::f64::consts::{PI, TAU};
 
+/// Curva suave (spline cúbica natural, o periódica si es cerrada) que pasa por todos los puntos.
+pub fn spline_through(p: &[P3], closed: bool, per_seg: usize) -> Vec<P3> {
+    let mut v: Vec<P3> = p.to_vec();
+    v.dedup_by(|a, b| a.dist(*b) < 1e-9);
+    if v.len() < 3 {
+        return v;
+    }
+    let real = v.len();
+    if closed {
+        // periódica: se resuelve con el lazo repetido y se toma la vuelta del medio
+        if v[0].dist(v[real - 1]) < 1e-9 {
+            v.pop();
+        }
+        let base = v.clone();
+        v.extend(base.iter().copied());
+        v.extend(base.iter().copied());
+        v.push(base[0]);
+    }
+    let n = v.len();
+    let mut t = vec![0.0; n];
+    for i in 1..n {
+        t[i] = t[i - 1] + v[i].dist(v[i - 1]).max(1e-12);
+    }
+    let solve = |f: &dyn Fn(usize) -> f64| -> Vec<f64> {
+        // segundas derivadas (Thomas)
+        let (mut m, mut c, mut d) = (vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        for i in 1..n - 1 {
+            let (h0, h1) = (t[i] - t[i - 1], t[i + 1] - t[i]);
+            let r = 6.0 * ((f(i + 1) - f(i)) / h1 - (f(i) - f(i - 1)) / h0);
+            let den = 2.0 * (h0 + h1) - h0 * c[i - 1];
+            c[i] = h1 / den;
+            d[i] = (r - h0 * d[i - 1]) / den;
+        }
+        for i in (1..n - 1).rev() {
+            m[i] = d[i] - c[i] * m[i + 1];
+        }
+        m
+    };
+    let m = [solve(&|i| v[i].x), solve(&|i| v[i].y), solve(&|i| v[i].z)];
+    let range = if closed { (n - 1) / 3..2 * (n - 1) / 3 } else { 0..n - 1 };
+    let mut out = vec![v[range.start]];
+    for i in range {
+        let h = t[i + 1] - t[i];
+        for k in 1..=per_seg.max(1) {
+            let b = k as f64 / per_seg.max(1) as f64;
+            let a = 1.0 - b;
+            let e = |p0: f64, p1: f64, m: &Vec<f64>| a * p0 + b * p1 + ((a * a * a - a) * m[i] + (b * b * b - b) * m[i + 1]) * h * h / 6.0;
+            out.push(P3::new(e(v[i].x, v[i + 1].x, &m[0]), e(v[i].y, v[i + 1].y, &m[1]), e(v[i].z, v[i + 1].z, &m[2])));
+        }
+    }
+    out
+}
+
 /// Vértices 2D de una geometría lineal abierta o cerrada (línea, polilínea, polilínea 3D).
 fn linear_pts(g: &Geometry) -> Option<(Vec<P2>, bool)> {
     match g {
@@ -58,15 +111,15 @@ pub fn offset(g: &Geometry, d: f64, side: P2) -> Option<Geometry> {
         }
         _ => {
             let (pts, closed) = linear_pts(g)?;
-            let s = side_of(&pts, side);
-            // offset_polyline desplaza a la derecha con distancia positiva
             let mut src = pts.clone();
             if closed {
                 src.push(pts[0]);
             }
-            let mut o = crate::geom::offset_polyline(&src, s * d);
-            if closed {
-                o.pop();
+            let s = side_of(&src, side);
+            let o = if closed { crate::geom::offset_ring(&pts, s * d) } else { crate::geom::offset_polyline(&pts, s * d) };
+            // un desfase interior mayor que la figura la voltearía: no hay resultado válido
+            if closed && crate::geom::polygon_area(&o) * crate::geom::polygon_area(&pts) <= 0.0 {
+                return None;
             }
             match g {
                 Geometry::Line { a, b } => Some(Geometry::Line { a: o[0].with_z(a.z), b: o[1].with_z(b.z) }),
@@ -91,6 +144,13 @@ pub fn segments(g: &Geometry) -> Vec<(P2, P2)> {
             vec![arc_points(*c, *r, *a0, e, 64)]
         }
         Geometry::Text { .. } | Geometry::Point { .. } | Geometry::Dim { .. } => vec![],
+        Geometry::Hatch { loops, .. } => loops.iter().filter(|l| l.len() > 2).map(|l| l.iter().copied().chain(std::iter::once(l[0])).collect()).collect(),
+        Geometry::Mesh { .. } | Geometry::Face3d { .. } => crate::cad::Entity::new(0, "0", None, g.clone()).outline(),
+        Geometry::Insert(_) => {
+            let mut flat = Vec::new();
+            crate::cad::Entity::new(0, "0", None, g.clone()).flatten(&mut flat);
+            return flat.iter().flat_map(|e| segments(&e.geom)).collect();
+        }
         _ => match linear_pts(g) {
             Some((mut p, closed)) => {
                 if closed && p.len() > 2 {
@@ -384,7 +444,16 @@ pub fn explode(g: &Geometry) -> Option<Vec<Geometry>> {
             }
             Some(v.windows(2).map(|w| Geometry::Line { a: w[0], b: w[1] }).collect())
         }
+        Geometry::Hatch { loops, .. } => Some(loops.iter().filter(|l| l.len() > 1).map(|l| Geometry::Polyline { pts: l.clone(), closed: true, elevation: 0.0 }).collect()),
         Geometry::Face3d { pts } => Some((0..4).map(|i| Geometry::Line { a: pts[i], b: pts[(i + 1) % 4] }).filter(|g| matches!(g, Geometry::Line { a, b } if a.dist(*b) > 0.0)).collect()),
+        Geometry::Mesh { v, faces } => Some(faces.iter().flat_map(|f| {
+            let r: Vec<P3> = f.iter().filter_map(|i| v.get(*i as usize).copied()).collect();
+            match r.len() {
+                3 => vec![Geometry::Face3d { pts: [r[0], r[1], r[2], r[2]] }],
+                4 => vec![Geometry::Face3d { pts: [r[0], r[1], r[2], r[3]] }],
+                _ => crate::acis::tri_rings(&[r]).into_iter().map(|t| Geometry::Face3d { pts: [t[0], t[1], t[2], t[2]] }).collect(),
+            }
+        }).collect()),
         _ => None,
     }
 }
@@ -477,6 +546,226 @@ pub fn array_polar(n: usize, total: f64) -> Vec<f64> {
     let step = if full { total / n as f64 } else { total / (n - 1) as f64 };
     (1..n).map(|i| step * i as f64).collect()
 }
+
+/// Elipse por centro, extremo de un semieje y longitud del otro, como polilínea cerrada.
+pub fn ellipse(c: P2, axis: P2, other: f64) -> Geometry {
+    let m = axis.sub(c);
+    let n = m.norm().perp().scale(other);
+    let pts = (0..72)
+        .map(|k| {
+            let (s, co) = (std::f64::consts::TAU * k as f64 / 72.0).sin_cos();
+            c.add(m.scale(co)).add(n.scale(s))
+        })
+        .collect();
+    Geometry::Polyline { pts, closed: true, elevation: 0.0 }
+}
+
+/// Chaflán de dos líneas: distancias `d1` y `d2` desde la esquina. Se conserva el lado señalado de cada una.
+#[allow(clippy::type_complexity)]
+pub fn chamfer(l1: (P2, P2), pa: P2, l2: (P2, P2), pb: P2, d1: f64, d2: f64) -> Option<((P2, P2), (P2, P2), Option<(P2, P2)>)> {
+    let x = line_inter(l1.0, l1.1, l2.0, l2.1)?;
+    let keep = |l: (P2, P2), p: P2| {
+        // extremo más lejano de la esquina en la dirección señalada
+        let dir = p.sub(x);
+        if l.0.sub(x).dot(dir) > l.1.sub(x).dot(dir) { l.0 } else { l.1 }
+    };
+    let (e1, e2) = (keep(l1, pa), keep(l2, pb));
+    if e1.dist(x) <= d1 || e2.dist(x) <= d2 {
+        return None;
+    }
+    let (a, b) = (x.add(e1.sub(x).norm().scale(d1)), x.add(e2.sub(x).norm().scale(d2)));
+    Some(((e1, a), (e2, b), (a.dist(b) > 1e-9).then_some((a, b))))
+}
+
+/// Estirar: mueve solo los vértices que caen dentro de la ventana.
+pub fn stretch(g: &mut Geometry, win: &crate::geom::BBox, d: P2) -> bool {
+    let mut hit = false;
+    let mut f2 = |p: &mut P2| {
+        if win.contains(*p) {
+            *p = p.add(d);
+            hit = true;
+        }
+    };
+    match g {
+        Geometry::Polyline { pts, .. } => pts.iter_mut().for_each(&mut f2),
+        Geometry::Hatch { loops, .. } => loops.iter_mut().flatten().for_each(&mut f2),
+        Geometry::Circle { c, .. } | Geometry::Arc { c, .. } => f2(c),
+        Geometry::Text { p, .. } => f2(p),
+        Geometry::Dim { a, b, loc, .. } => [a, b, loc].into_iter().for_each(f2),
+        Geometry::Line { a, b } => {
+            for p in [a, b] {
+                let mut q = p.xy();
+                f2(&mut q);
+                *p = q.with_z(p.z);
+            }
+        }
+        Geometry::Point { p } => {
+            let mut q = p.xy();
+            f2(&mut q);
+            *p = q.with_z(p.z);
+        }
+        Geometry::Polyline3d { pts, .. } => pts.iter_mut().for_each(|p| {
+            let mut q = p.xy();
+            f2(&mut q);
+            *p = q.with_z(p.z);
+        }),
+        Geometry::Face3d { pts } => pts.iter_mut().for_each(|p| {
+            let mut q = p.xy();
+            f2(&mut q);
+            *p = q.with_z(p.z);
+        }),
+        Geometry::Mesh { v, .. } => v.iter_mut().for_each(|p| {
+            let mut q = p.xy();
+            f2(&mut q);
+            *p = q.with_z(p.z);
+        }),
+        Geometry::Image { p, .. } => f2(p),
+        // un bloque se mueve entero si su punto de inserción cae en la ventana
+        Geometry::Insert(i) => {
+            let q = i.p;
+            f2(&mut i.p);
+            let m = i.p.sub(q);
+            i.attribs.iter_mut().for_each(|a| a.p = a.p.add(m));
+        }
+    }
+    hit
+}
+
+/// Puntos de control (pinzamientos) de un objeto y qué pasa al arrastrar cada uno.
+pub fn grips(g: &Geometry) -> Vec<P2> {
+    match g {
+        Geometry::Line { a, b } => vec![a.xy(), b.xy(), a.xy().lerp(b.xy(), 0.5)],
+        Geometry::Polyline { pts, .. } => pts.clone(),
+        Geometry::Polyline3d { pts, .. } => pts.iter().map(|p| p.xy()).collect(),
+        Geometry::Circle { c, r } => vec![*c, c.add(P2::new(*r, 0.0)), c.add(P2::new(0.0, *r)), c.add(P2::new(-r, 0.0)), c.add(P2::new(0.0, -r))],
+        Geometry::Arc { c, r, a0, a1 } => {
+            let mut e = *a1;
+            while e < *a0 {
+                e += std::f64::consts::TAU;
+            }
+            [*a0, e, (a0 + e) / 2.0].iter().map(|a| c.add(P2::new(a.cos(), a.sin()).scale(*r))).collect()
+        }
+        Geometry::Point { p } => vec![p.xy()],
+        Geometry::Text { p, .. } => vec![*p],
+        Geometry::Dim { a, b, loc, .. } => vec![*a, *b, *loc],
+        Geometry::Face3d { pts } => pts.iter().map(|p| p.xy()).collect(),
+        Geometry::Hatch { loops, .. } => loops.iter().flatten().copied().collect(),
+        // demasiados vértices estorban: la malla se toma por el primero
+        Geometry::Mesh { v, .. } => v.first().map(|p| p.xy()).into_iter().collect(),
+        Geometry::Image { p, u, v, .. } => vec![*p, p.add(*u), p.add(*u).add(*v), p.add(*v)],
+        Geometry::Insert(i) => std::iter::once(i.p).chain(i.attribs.iter().filter(|a| !a.text.is_empty()).map(|a| a.p)).collect(),
+    }
+}
+
+/// Lleva el pinzamiento `i` de un objeto al punto `p`.
+pub fn move_grip(g: &mut Geometry, i: usize, p: P2) {
+    match g {
+        Geometry::Line { a, b } => match i {
+            0 => *a = p.with_z(a.z),
+            1 => *b = p.with_z(b.z),
+            _ => {
+                let d = p.sub(a.xy().lerp(b.xy(), 0.5));
+                *a = a.xy().add(d).with_z(a.z);
+                *b = b.xy().add(d).with_z(b.z);
+            }
+        },
+        Geometry::Polyline { pts, .. } => {
+            if let Some(q) = pts.get_mut(i) {
+                *q = p;
+            }
+        }
+        Geometry::Polyline3d { pts, .. } => {
+            if let Some(q) = pts.get_mut(i) {
+                *q = p.with_z(q.z);
+            }
+        }
+        Geometry::Circle { c, r } => {
+            if i == 0 {
+                *c = p;
+            } else {
+                *r = c.dist(p).max(1e-6);
+            }
+        }
+        Geometry::Arc { c, r, a0, a1 } => {
+            // los otros dos puntos quedan fijos: el arco pasa por los tres
+            let q = grips(&Geometry::Arc { c: *c, r: *r, a0: *a0, a1: *a1 });
+            let (s, e, m) = match i {
+                0 => (p, q[1], q[2]),
+                1 => (q[0], p, q[2]),
+                _ => (q[0], q[1], p),
+            };
+            if let Some(Geometry::Arc { c: c2, r: r2, a0: b0, a1: b1 }) = arc_3p(s, m, e) {
+                (*c, *r, *a0, *a1) = (c2, r2, b0, b1);
+            }
+        }
+        Geometry::Point { p: q } => *q = p.with_z(q.z),
+        Geometry::Text { p: q, .. } => *q = p,
+        Geometry::Dim { a, b, loc, .. } => match i {
+            0 => *a = p,
+            1 => *b = p,
+            _ => *loc = p,
+        },
+        Geometry::Face3d { pts } => {
+            if let Some(q) = pts.get_mut(i) {
+                *q = p.with_z(q.z);
+            }
+        }
+        Geometry::Hatch { loops, .. } => {
+            if let Some(q) = loops.iter_mut().flatten().nth(i) {
+                *q = p;
+            }
+        }
+        Geometry::Mesh { v, .. } => {
+            if let Some(d) = v.first().map(|q| p.sub(q.xy())) {
+                v.iter_mut().for_each(|q| *q = q.xy().add(d).with_z(q.z));
+            }
+        }
+        Geometry::Image { p: o, u, v, .. } => {
+            // la esquina 0 mueve; las otras cambian el tamaño sin deformar, con la opuesta fija
+            let c = [*o, o.add(*u), o.add(*u).add(*v), o.add(*v)];
+            if i == 0 {
+                *o = p;
+            } else if i < 4 {
+                let k = c[(i + 2) % 4];
+                let (d0, d1) = (c[i].dist(k), p.dist(k));
+                if d0 > 0.0 && d1 > 1e-9 {
+                    let s = d1 / d0;
+                    *o = k.add(o.sub(k).scale(s));
+                    (*u, *v) = (u.scale(s), v.scale(s));
+                }
+            }
+        }
+        Geometry::Insert(ins) => {
+            if i == 0 {
+                let d = p.sub(ins.p);
+                ins.p = p;
+                ins.attribs.iter_mut().for_each(|a| a.p = a.p.add(d));
+            } else if let Some(a) = ins.attribs.iter_mut().filter(|a| !a.text.is_empty()).nth(i - 1) {
+                a.p = p;
+            }
+        }
+    }
+}
+
+/// Arco que pasa por tres puntos. Se calcula respecto al primero: con coordenadas de 7 cifras
+/// (MAGNA-SIRGAS) elevarlas al cuadrado perdía milímetros.
+pub fn arc_3p(a: P2, b: P2, c: P2) -> Option<Geometry> {
+    let (u, v) = (b.sub(a), c.sub(a));
+    let d = 2.0 * u.cross(v);
+    if d.abs() < 1e-12 * u.len().max(1e-9) * v.len().max(1e-9) {
+        return None;
+    }
+    let (u2, v2) = (u.dot(u), v.dot(v));
+    let ctr = P2::new((v.y * u2 - u.y * v2) / d, (u.x * v2 - v.x * u2) / d);
+    let r = ctr.len();
+    let ang = |p: P2| (p.y - ctr.y).atan2(p.x - ctr.x);
+    let (s, e) = (ang(P2::default()), ang(v));
+    // antihorario si b queda a la derecha de a→c
+    let (a0, a1) = if d > 0.0 { (s, e) } else { (e, s) };
+    let a1 = if a1 < a0 { a1 + std::f64::consts::TAU } else { a1 };
+    Some(Geometry::Arc { c: a.add(ctr), r, a0, a1 })
+}
+
 
 #[allow(dead_code)]
 fn _p3(p: P2) -> P3 {

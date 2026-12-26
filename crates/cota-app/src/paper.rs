@@ -8,10 +8,21 @@ use egui::{Color32, Pos2, Shape, Stroke};
 pub fn layout_tabs(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        let mut tabs: Vec<(Option<u64>, String)> = vec![(None, "Modelo".into())];
-        tabs.extend(app.doc.layouts.iter().map(|l| (Some(l.id), l.name.clone())));
+        #[derive(PartialEq, Clone, Copy)]
+        enum Tab {
+            Model,
+            View3d,
+            Sheet(u64),
+        }
+        let now = match app.active_layout {
+            Some(id) => Tab::Sheet(id),
+            None if app.view3d.open => Tab::View3d,
+            None => Tab::Model,
+        };
+        let mut tabs: Vec<(Tab, String)> = vec![(Tab::Model, "Modelo".into()), (Tab::View3d, "Vista 3D".into())];
+        tabs.extend(app.doc.layouts.iter().map(|l| (Tab::Sheet(l.id), l.name.clone())));
         for (id, name) in tabs {
-            let sel = app.active_layout == id;
+            let sel = now == id;
             let galley = ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(12.0), if sel { theme::TEXT } else { theme::MUTED });
             let (r, resp) = ui.allocate_exact_size(egui::vec2(galley.size().x + 22.0, 22.0), egui::Sense::click());
             let bg = if sel { theme::PANEL } else if resp.hovered() { theme::HOVER } else { theme::TABSTRIP };
@@ -21,11 +32,12 @@ pub fn layout_tabs(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.painter().galley(r.center() - galley.size() / 2.0, galley, theme::TEXT);
             if resp.clicked() {
-                app.active_layout = id;
+                app.view3d.open = id == Tab::View3d;
+                app.active_layout = if let Tab::Sheet(l) = id { Some(l) } else { None };
                 app.paper_fit = true;
             }
-            if resp.double_clicked() && id.is_some() {
-                app.dialogs.layout.layout = id;
+            if let (true, Tab::Sheet(l)) = (resp.double_clicked(), id) {
+                app.dialogs.layout.layout = Some(l);
                 app.dialogs.layout.open = true;
             }
         }
@@ -115,7 +127,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, lid: u64) {
         }
         let vp = painter.with_clip_rect(vr.intersect(rect));
         let tp = |p: P2| to(vx + (p.x - win.min.x) * k, vy + (p.y - win.min.y) * k);
-        draw_prims(&vp, &app.prims, &win, &tp, k, s, 0.0, &labels, false);
+        let prims = app.prims_at(*scale);
+        draw_prims(&vp, prims.iter(), &win, &tp, k, s, 0.0, &labels, false);
         painter.add(Shape::closed_line(vec![vr.left_top(), vr.right_top(), vr.right_bottom(), vr.left_bottom()], Stroke::new(lw, black)));
         if !title.is_empty() {
             painter.text(to(vx + vw / 2.0, vy - 3.0), egui::Align2::CENTER_TOP, format!("{}  ESC. 1:{:.0}", title, scale), egui::FontId::proportional((3.0 * s).clamp(6.0, 40.0)), black);
@@ -160,7 +173,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, lid: u64) {
 
 /// Dibuja primitivas con una transformación modelo→pantalla (k = mm de papel por unidad, s = px por mm).
 #[allow(clippy::too_many_arguments)]
-fn draw_prims(vp: &egui::Painter, prims: &[cota_core::cad::Prim], win: &BBox, tp: &dyn Fn(P2) -> Pos2, k: f64, s: f32, rot_off: f64, labels: &std::collections::HashMap<String, f64>, paper_entities: bool) {
+#[allow(clippy::too_many_arguments)]
+fn draw_prims<'a>(vp: &egui::Painter, prims: impl IntoIterator<Item = &'a cota_core::cad::Prim>, win: &BBox, tp: &dyn Fn(P2) -> Pos2, k: f64, s: f32, rot_off: f64, labels: &std::collections::HashMap<String, f64>, paper_entities: bool) {
     let mut mesh = egui::Mesh::default();
     for pr in prims {
         if !pr.bbox().intersects(win) {
@@ -178,6 +192,7 @@ fn draw_prims(vp: &egui::Painter, prims: &[cota_core::cad::Prim], win: &BBox, tp
                     vp.add(Shape::line(v, st));
                 }
             }
+            PrimKind::Image { path, quad } => crate::textures::paint(vp, path, quad.map(tp), None),
             PrimKind::Tri { pts } => {
                 let b = mesh.vertices.len() as u32;
                 for q in pts {
@@ -227,6 +242,7 @@ fn draw_prims(vp: &egui::Painter, prims: &[cota_core::cad::Prim], win: &BBox, tp
 /// Presentación importada de un DWG/DXF: hoja, cajetín y ventanas tal como vienen del archivo.
 fn show_imported(app: &mut App, painter: &egui::Painter, rect: egui::Rect, l: &cota_core::project::Layout, to: &dyn Fn(f64, f64) -> Pos2, s: f32, labels: &std::collections::HashMap<String, f64>) {
     let ps = l.paper_space.as_ref().unwrap();
+    let prims = app.prims_at(ps.viewports.first().map(|v| v.scale_den()).unwrap_or(0.0));
     let sheet = egui::Rect::from_two_pos(to(0.0, 0.0), to(l.paper_w, l.paper_h));
     painter.rect_filled(sheet.translate(egui::vec2(5.0, 5.0)), 0.0, Color32::from_black_alpha(90));
     painter.rect_filled(sheet, 0.0, Color32::WHITE);
@@ -237,11 +253,28 @@ fn show_imported(app: &mut App, painter: &egui::Painter, rect: egui::Rect, l: &c
             let q = v.to_paper(p);
             to(q.x, q.y)
         };
-        draw_prims(&vpp, &app.prims, &v.model_window(), &tp, v.k(), s, v.twist, labels, false);
+        draw_prims(&vpp, prims.iter().filter(|p| v.show.admits(p)), &v.model_window(), &tp, v.k(), s, v.twist, labels, false);
     }
     let paper = app.doc.paper_prims(l);
     let all = BBox { min: P2::new(-1e9, -1e9), max: P2::new(1e9, 1e9) };
     draw_prims(painter, &paper, &all, &|p: P2| to(p.x, p.y), 1.0, s, 0.0, &Default::default(), true);
     let scales: Vec<String> = ps.viewports.iter().map(|v| format!("1:{:.0}", v.scale_den())).collect();
-    painter.text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, format!("{}  ·  {}  ·  ventanas {}  ·  importada del DWG", l.name, l.paper, if scales.is_empty() { "—".into() } else { scales.join(", ") }), egui::FontId::proportional(12.5), theme::TEXT);
+    painter.text(rect.left_top() + egui::vec2(10.0, 8.0), egui::Align2::LEFT_TOP, format!("{}  ·  {}  ·  ventanas {}{}", l.name, l.paper, if scales.is_empty() { "—".into() } else { scales.join(", ") }, if l.paper.ends_with("(importado)") { "  ·  importada del DWG" } else { "" }), egui::FontId::proportional(12.5), theme::TEXT);
+}
+
+impl App {
+    /// Dibujo con los rótulos al tamaño de una ventana 1:`scale`, igual que saldrá en el PDF.
+    pub fn prims_at(&mut self, scale: f64) -> std::sync::Arc<Vec<cota_core::cad::Prim>> {
+        self.paper_cache.retain(|c| c.0 == self.rev);
+        if let Some(c) = self.paper_cache.iter().find(|c| (c.1 - scale).abs() < 1e-6) {
+            return c.2.clone();
+        }
+        let p = std::sync::Arc::new(self.doc.render_at(scale));
+        // unas pocas escalas a la vez: una hoja puede tener ventanas distintas
+        if self.paper_cache.len() >= 4 {
+            self.paper_cache.remove(0);
+        }
+        self.paper_cache.push((self.rev, scale, p.clone()));
+        p
+    }
 }

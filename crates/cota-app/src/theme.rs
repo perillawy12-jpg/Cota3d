@@ -14,6 +14,8 @@ pub const HOVER_BORDER: Color32 = Color32::from_rgb(0x6A, 0x86, 0xB0);
 pub const TEXT: Color32 = Color32::from_rgb(0xEE, 0xF0, 0xF3);
 pub const MUTED: Color32 = Color32::from_rgb(0xA9, 0xB1, 0xBD);
 pub const ACCENT: Color32 = Color32::from_rgb(0x3B, 0x9B, 0xEB);
+/// Botón principal: contraste 5.9:1 con texto blanco.
+pub const PRIMARY: Color32 = Color32::from_rgb(0x1E, 0x62, 0xB0);
 pub const LOGO: Color32 = Color32::from_rgb(0x1F, 0x8F, 0x7E);
 pub const WARN: Color32 = Color32::from_rgb(0xF0, 0xB0, 0x40);
 pub const ERROR: Color32 = Color32::from_rgb(0xF0, 0x60, 0x58);
@@ -24,6 +26,17 @@ pub const CMD_BG: Color32 = Color32::from_rgb(0x1C, 0x21, 0x28);
 pub const PAPER_BG: Color32 = Color32::from_rgb(0x55, 0x5D, 0x69);
 
 pub fn apply(ctx: &egui::Context) {
+    // la letra normal no trae flechas ni signos matemáticos; la monoespaciada sí, y queda de respaldo
+    let mut f = egui::FontDefinitions::default();
+    let mono = f.families.get(&egui::FontFamily::Monospace).cloned().unwrap_or_default();
+    if let Some(v) = f.families.get_mut(&egui::FontFamily::Proportional) {
+        for m in mono {
+            if !v.contains(&m) {
+                v.push(m);
+            }
+        }
+    }
+    ctx.set_fonts(f);
     let mut v = Visuals::dark();
     v.panel_fill = PANEL;
     v.override_text_color = Some(TEXT);

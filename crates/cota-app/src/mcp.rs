@@ -37,7 +37,7 @@ pub fn tools() -> Value {
     json!([
         {"name": "estado_proyecto", "description": "Resumen del proyecto abierto en Cota 3D: nombre, archivo, conteos (puntos, superficies, alineamientos, perfiles, obras lineales, redes, entidades, capas, presentaciones), extensión del dibujo y últimos mensajes de la línea de comandos.", "inputSchema": s(json!({}), &[])},
         {"name": "ejecutar_comando", "description": "Escribe en la línea de comandos de Cota 3D, igual que un usuario (comandos tipo AutoCAD/Civil 3D en español o inglés). Cada elemento es una entrada: un comando, una coordenada 'x,y', '@dx,dy', un número o un comando transparente ('BD N45E 20, 'NE n e, 'SO abscisa desplaz). Use \"\" para Enter (terminar). Ej.: [\"LINEA\", \"0,0\", \"@10,0\", \"@0,10\", \"\"]. Escriba AYUDA para la lista de comandos. Los comandos que abren cuadros de diálogo de archivos no sirven aquí: use las herramientas abrir_archivo, guardar_proyecto, exportar e importar_puntos. Devuelve los mensajes que produjo.", "inputSchema": s(json!({"entradas": {"type": "array", "items": {"type": "string"}}}), &["entradas"])},
-        {"name": "listar_entidades", "description": "Lista entidades CAD (líneas, polilíneas, círculos, arcos, textos, puntos, cotas, caras 3D) con id, tipo, capa, longitud y caja envolvente. Filtros opcionales por capa y tipo.", "inputSchema": s(json!({"capa": {"type": "string"}, "tipo": {"type": "string", "description": "LINE, LWPOLYLINE, POLYLINE3D, CIRCLE, ARC, TEXT, POINT, DIMENSION, 3DFACE"}, "limite": {"type": "integer", "default": 200}}), &[])},
+        {"name": "listar_entidades", "description": "Lista entidades CAD (líneas, polilíneas, círculos, arcos, textos, puntos, cotas, caras 3D) con id, tipo, capa, longitud y caja envolvente. Filtros opcionales por capa y tipo.", "inputSchema": s(json!({"capa": {"type": "string"}, "tipo": {"type": "string", "description": "LINE, LWPOLYLINE, POLYLINE3D, CIRCLE, ARC, TEXT, POINT, DIMENSION, 3DFACE, HATCH"}, "limite": {"type": "integer", "default": 200}}), &[])},
         {"name": "agregar_geometria", "description": "Dibuja geometría CAD. Cada objeto: {\"tipo\":\"linea\",\"a\":[x,y,z?],\"b\":[x,y,z?]} | {\"tipo\":\"polilinea\",\"puntos\":[[x,y],...],\"cerrada\":bool} | {\"tipo\":\"polilinea3d\",\"puntos\":[[x,y,z],...]} | {\"tipo\":\"circulo\",\"centro\":[x,y],\"radio\":r} | {\"tipo\":\"arco\",\"centro\":[x,y],\"radio\":r,\"inicio\":grados,\"fin\":grados} | {\"tipo\":\"texto\",\"punto\":[x,y],\"texto\":\"...\",\"altura\":h,\"giro\":grados} | {\"tipo\":\"punto\",\"punto\":[x,y,z]}. Coordenadas en metros (Este, Norte, Cota).", "inputSchema": s(json!({"objetos": {"type": "array", "items": {"type": "object"}}, "capa": {"type": "string"}, "color": {"type": "integer", "description": "Color ACI 1-255 (opcional)"}}), &["objetos"])},
         {"name": "borrar", "description": "Borra entidades CAD por id.", "inputSchema": s(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &["ids"])},
         {"name": "capas", "description": "Lista las capas (nombre, color ACI, visible, bloqueada, nº de objetos). Con 'crear' crea o modifica una capa; con 'actual' la deja como capa actual.", "inputSchema": s(json!({"crear": {"type": "string"}, "color": {"type": "integer"}, "visible": {"type": "boolean"}, "actual": {"type": "string"}}), &[])},
@@ -49,8 +49,10 @@ pub fn tools() -> Value {
         {"name": "crear_alineamiento", "description": "Crea un alineamiento horizontal por sus vértices (PI) con curvas circulares del radio dado.", "inputSchema": s(json!({"nombre": {"type": "string"}, "vertices": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "radio": {"type": "number", "default": 30}}), &["nombre", "vertices"])},
         {"name": "info_alineamiento", "description": "Datos de un alineamiento: longitud, tabla de curvas y, si se dan abscisa/desplazamiento, las coordenadas de ese punto; o la abscisa y el desplazamiento de un punto x,y.", "inputSchema": s(json!({"nombre": {"type": "string"}, "abscisa": {"type": "number"}, "desplazamiento": {"type": "number"}, "x": {"type": "number"}, "y": {"type": "number"}}), &[])},
         {"name": "perfil_terreno", "description": "Crea el perfil del terreno de un alineamiento sobre una superficie y su vista de perfil.", "inputSchema": s(json!({"alineamiento": {"type": "string"}, "superficie": {"type": "string"}}), &[])},
+        {"name": "crear_explanacion", "description": "Plataforma horizontal con taludes de corte y relleno hasta el terreno. Devuelve volúmenes. Sin 'cota' busca la que compensa corte y relleno. Taludes en H:1V.", "inputSchema": s(json!({"contorno": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "Vértices [x, y] de la plataforma"}, "cota": {"type": "number"}, "talud_corte": {"type": "number", "default": 1.0}, "talud_relleno": {"type": "number", "default": 1.5}, "ancho_maximo": {"type": "number", "default": 60}, "superficie": {"type": "string"}, "nombre": {"type": "string"}}), &["contorno"])},
+        {"name": "hojas_planta_perfil", "description": "Crea o actualiza las hojas planta-perfil de un alineamiento (requiere su vista de perfil). Luego se exportan con exportar formato pdf.", "inputSchema": s(json!({"alineamiento": {"type": "string"}, "papel": {"type": "string", "description": "A0, A1, A2, A3, A4, Carta o Pliego", "default": "A1"}, "escala": {"type": "number", "default": 1000}, "traslape": {"type": "number", "default": 20}}), &[])},
         {"name": "informe", "description": "Informes de texto: cantidades (volúmenes, redes, longitudes), tabla de curvas, PVI, redes.", "inputSchema": s(json!({"tipo": {"type": "string", "enum": ["cantidades", "curvas", "pvi", "redes", "presion", "cobertura"]}}), &["tipo"])},
-        {"name": "abrir_archivo", "description": "Abre un archivo del equipo: proyecto .cota, DWG (convierte con AutoCAD/Civil 3D en segundo plano; revise estado_proyecto después), DXF, LandXML, o puntos CSV/TXT.", "inputSchema": s(json!({"ruta": {"type": "string"}}), &["ruta"])},
+        {"name": "abrir_archivo", "description": "Abre un archivo del equipo: proyecto .cota, DWG (convierte con AutoCAD/Civil 3D en segundo plano; revise estado_proyecto después), DXF, LandXML, o puntos CSV/TXT.", "inputSchema": s(json!({"ruta": {"type": "string"}, "descartar_cambios": {"type": "boolean", "description": "Abrir aunque el dibujo actual tenga cambios sin guardar (se pierden). Pregunte antes al usuario."}}), &["ruta"])},
         {"name": "guardar_proyecto", "description": "Guarda el proyecto como .cota (en la ruta dada o en la actual).", "inputSchema": s(json!({"ruta": {"type": "string"}}), &[])},
         {"name": "exportar", "description": "Exporta a PDF (todas las presentaciones o las indicadas por nombre), DXF, LandXML o CSV de puntos. DWG: use ejecutar_comando GUARDARDWG en la ventana.", "inputSchema": s(json!({"formato": {"type": "string", "enum": ["pdf", "dxf", "landxml", "csv"]}, "ruta": {"type": "string"}, "presentaciones": {"type": "array", "items": {"type": "string"}}}), &["formato", "ruta"])},
         {"name": "vista", "description": "Ajusta la vista: zoom a la extensión o a una ventana [x0,y0,x1,y1], o abre una presentación por nombre ('Modelo' para volver).", "inputSchema": s(json!({"extension": {"type": "boolean"}, "ventana": {"type": "array", "items": {"type": "number"}}, "presentacion": {"type": "string"}}), &[])},
@@ -71,6 +73,28 @@ fn text(s: impl Into<String>) -> Result<Vec<Content>, String> {
 }
 fn jtext(v: Value) -> Result<Vec<Content>, String> {
     text(serde_json::to_string_pretty(&v).unwrap_or_default())
+}
+
+/// Minúsculas y sin tildes, para comparar nombres escritos por personas.
+fn fold(s: &str) -> String {
+    s.trim().to_lowercase().chars().map(|c| match c { 'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' | 'ü' => 'u', c => c }).collect()
+}
+fn dxf_names(g: &Geometry) -> &'static [&'static str] {
+    match g {
+        Geometry::Line { .. } => &["line"],
+        Geometry::Polyline { .. } => &["lwpolyline", "polyline", "pline"],
+        Geometry::Polyline3d { .. } => &["polyline3d", "3dpolyline"],
+        Geometry::Circle { .. } => &["circle"],
+        Geometry::Arc { .. } => &["arc"],
+        Geometry::Point { .. } => &["point"],
+        Geometry::Text { .. } => &["text", "mtext"],
+        Geometry::Dim { .. } => &["dimension", "dim"],
+        Geometry::Face3d { .. } => &["3dface"],
+        Geometry::Hatch { .. } => &["hatch", "solid"],
+        Geometry::Mesh { .. } => &["mesh", "polyface", "3dsolid"],
+        Geometry::Image { .. } => &["image"],
+        Geometry::Insert(_) => &["insert", "block", "blockreference"],
+    }
 }
 
 fn find_surface<'a>(app: &'a App, name: Option<&str>) -> Result<&'a cota_core::surface::Surface, String> {
@@ -134,8 +158,8 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
         "listar_entidades" => {
             let lim = a.get("limite").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
             let capa = st("capa");
-            let tipo = st("tipo").map(|t| t.to_uppercase());
-            let sel: Vec<&Entity> = app.doc.entities.iter().filter(|e| capa.as_ref().map(|c| e.layer.eq_ignore_ascii_case(c)).unwrap_or(true) && tipo.as_ref().map(|t| e.geom.type_name() == t).unwrap_or(true)).collect();
+            let tipo = st("tipo").map(|t| fold(&t));
+            let sel: Vec<&Entity> = app.doc.entities.iter().filter(|e| capa.as_ref().map(|c| e.layer.eq_ignore_ascii_case(c)).unwrap_or(true) && tipo.as_ref().map(|t| fold(e.geom.type_name()) == *t || dxf_names(&e.geom).contains(&t.as_str())).unwrap_or(true)).collect();
             let v: Vec<Value> = sel.iter().take(lim).map(|e| {
                 let b = e.bbox();
                 let mut o = json!({"id": e.id, "tipo": e.geom.type_name(), "capa": e.layer, "longitud": (e.length() * 1000.0).round() / 1000.0, "caja": [b.min.x, b.min.y, b.max.x, b.max.y]});
@@ -180,7 +204,7 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
                 };
                 let Some(g) = g else { return Err(format!("Objeto {} no válido: {}", i, o)) };
                 let id = app.doc.new_id();
-                app.doc.entities.push(Entity { id, layer: layer.clone(), color, geom: g });
+                app.doc.entities.push(Entity { id, layer: layer.clone(), color, geom: g, z: 0.0, thick: 0.0 });
                 ids.push(id);
             }
             app.changed();
@@ -332,6 +356,35 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
                 None => text(app.log.last().map(|l| l.1.clone()).unwrap_or_default()),
             }
         }
+        "crear_explanacion" => {
+            let pad: Vec<P2> = a.get("contorno").and_then(|v| v.as_array()).map(|v| v.iter().filter_map(arr2).collect()).unwrap_or_default();
+            let (sid, tin) = find_surface(app, st("superficie").as_deref()).map(|s| (s.id, s.tin.clone()))?;
+            let (c, r, w) = (num("talud_corte").unwrap_or(1.0), num("talud_relleno").unwrap_or(1.5), num("ancho_maximo").unwrap_or(60.0));
+            let z = match num("cota") {
+                Some(z) => z,
+                None => cota_core::grading::balance(&pad, c, r, w, 1.0, &tin)?,
+            };
+            app.checkpoint();
+            match app.doc.create_grading(&st("nombre").unwrap_or_default(), &pad, z, c, r, w, sid) {
+                Ok(m) => {
+                    app.changed();
+                    app.info(m.clone());
+                    text(m)
+                }
+                Err(e) => {
+                    app.undo.pop();
+                    Err(e)
+                }
+            }
+        }
+        "hojas_planta_perfil" => {
+            let id = find_alignment(app, st("alineamiento").as_deref())?.id;
+            let want = st("papel").unwrap_or_else(|| "A1".into()).to_lowercase();
+            let paper = cota_core::project::PAPERS.iter().position(|p| p.0.to_lowercase().starts_with(&want)).ok_or("Papel no reconocido")?;
+            let n0 = app.log.len();
+            app.make_sheets(id, paper, num("escala").unwrap_or(1000.0), num("traslape").unwrap_or(20.0));
+            text(app.log.iter().skip(n0).map(|l| l.1.clone()).collect::<Vec<_>>().join("\n"))
+        }
         "abrir_archivo" => {
             let p = PathBuf::from(st("ruta").ok_or("Falta 'ruta'")?);
             if !p.is_file() {
@@ -341,8 +394,12 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
             if matches!(ext.as_str(), "csv" | "txt" | "pnezd") {
                 return call(app, "importar_puntos", &json!({"ruta": p}));
             }
+            let inserts = matches!(ext.as_str(), "xml" | "landxml");
+            if app.dirty && !inserts && !a.get("descartar_cambios").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err("El dibujo abierto tiene cambios sin guardar. Guárdelo con guardar_proyecto, o confirme con el usuario y repita con descartar_cambios = true.".into());
+            }
             let n0 = app.log.len();
-            app.open_path(p);
+            app.open_now(p);
             let msgs: Vec<String> = app.log.iter().skip(n0).map(|l| l.1.clone()).collect();
             text(msgs.join("\n") + if app.job_rx.is_some() { "\n(La conversión del DWG sigue en segundo plano: consulte estado_proyecto hasta que conversion_dwg_en_curso sea false.)" } else { "" })
         }
@@ -351,10 +408,9 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
             if p.extension().is_none() {
                 p.set_extension("cota");
             }
-            std::fs::write(&p, app.doc.to_json()).map_err(|e| format!("No se pudo guardar: {e}"))?;
-            app.path = Some(p.clone());
-            app.dirty = false;
-            app.info(format!("Guardado en {}", p.display()));
+            if !app.save_to(p.clone()) {
+                return Err(app.log.last().map(|l| l.1.clone()).unwrap_or_else(|| "No se pudo guardar".into()));
+            }
             text(format!("Guardado en {}", p.display()))
         }
         "exportar" => {
@@ -417,9 +473,24 @@ pub fn call(app: &mut App, tool: &str, a: &Value) -> Result<Vec<Content>, String
 
 // ------------------------------------------------------------------ servidor local en la ventana
 
-fn port_file() -> PathBuf {
+pub fn port_file() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("Cota3D").join("mcp_puerto.txt")
+}
+
+/// Secreto de esta sesión: solo quien puede leer los archivos del usuario lo conoce. Cualquier página web
+/// abierta en el navegador puede conectarse a 127.0.0.1, así que el puerto por sí solo no protege nada.
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    // RandomState toma su semilla del generador del sistema operativo
+    (0..4).map(|i| { let mut h = std::collections::hash_map::RandomState::new().build_hasher(); h.write_usize(i); format!("{:016x}", h.finish()) }).collect()
+}
+
+/// (puerto, secreto) que dejó la ventana.
+fn read_port_file() -> Option<(u16, String)> {
+    let s = std::fs::read_to_string(port_file()).ok()?;
+    let mut it = s.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.to_string()))
 }
 
 /// Abre el servidor local de la ventana. Devuelve el receptor de peticiones para el hilo de la interfaz.
@@ -434,23 +505,39 @@ pub fn start_server(ctx: egui::Context) -> Option<Receiver<Request>> {
     let (listener, port) = listener?;
     let pf = port_file();
     let _ = std::fs::create_dir_all(pf.parent().unwrap());
-    let _ = std::fs::write(&pf, port.to_string());
+    let token = new_token();
+    let _ = std::fs::write(&pf, format!("{port} {token}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&pf, std::fs::Permissions::from_mode(0o600));
+    }
     let (tx, rx) = channel::<Request>();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (tx, ctx) = (tx.clone(), ctx.clone());
-            std::thread::spawn(move || serve_conn(stream, tx, ctx));
+            let (tx, ctx, token) = (tx.clone(), ctx.clone(), token.clone());
+            std::thread::spawn(move || serve_conn(stream, tx, ctx, token));
         }
     });
     Some(rx)
 }
 
-fn serve_conn(stream: TcpStream, tx: Sender<Request>, ctx: egui::Context) {
+fn serve_conn(stream: TcpStream, tx: Sender<Request>, ctx: egui::Context, token: String) {
     let Ok(mut w) = stream.try_clone() else { return };
-    let r = BufReader::new(stream);
+    let mut r = BufReader::new(stream);
+    // la primera línea tiene que ser la credencial; cualquier otra cosa (un POST de una página web, por
+    // ejemplo) cierra la conexión sin leer nada más
+    let mut hello = String::new();
+    if std::io::Read::take(&mut r, 512).read_line(&mut hello).is_err() {
+        return;
+    }
+    let ok = serde_json::from_str::<Value>(&hello).ok().and_then(|v| v.get("clave").and_then(|c| c.as_str()).map(|c| c == token)).unwrap_or(false);
+    if !ok || writeln!(w, "{}", json!({"ok": true, "programa": "Cota 3D"})).is_err() {
+        return;
+    }
     for line in r.lines() {
         let Ok(line) = line else { return };
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { return };
         let id = v.get("id").cloned().unwrap_or(Value::Null);
         let tool = v.get("tool").and_then(|t| t.as_str()).unwrap_or("").to_string();
         let args = v.get("args").cloned().unwrap_or(json!({}));
@@ -527,23 +614,26 @@ pub fn base64(data: &[u8]) -> String {
 // ------------------------------------------------------------------ servidor MCP por stdio
 
 fn connect() -> Option<TcpStream> {
-    let mut ports: Vec<u16> = std::fs::read_to_string(port_file()).ok().and_then(|s| s.trim().parse().ok()).into_iter().collect();
-    ports.extend(FIRST_PORT..FIRST_PORT + 10);
-    for p in ports {
-        if let Ok(s) = TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, p).into(), Duration::from_millis(300)) {
-            // comprobar que es Cota 3D
-            let mut s2 = s.try_clone().ok()?;
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            if writeln!(s2, "{}", json!({"id": 0, "tool": "estado_proyecto", "args": {}})).is_ok() {
-                let mut line = String::new();
-                if BufReader::new(s.try_clone().ok()?).read_line(&mut line).is_ok() && line.contains("\"ok\"") {
-                    let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
-                    return Some(s);
-                }
-            }
+    let (port, token) = read_port_file()?;
+    let s = TcpStream::connect_timeout(&(std::net::Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(500)).ok()?;
+    let mut w = s.try_clone().ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    writeln!(w, "{}", json!({"clave": token})).ok()?;
+    // byte a byte: el lector de verdad se crea después y no debe perder nada
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < 512 {
+        std::io::Read::read_exact(&mut w, &mut b).ok()?;
+        if b[0] == b'\n' {
+            break;
         }
+        line.push(b[0]);
     }
-    None
+    if !String::from_utf8_lossy(&line).contains("Cota 3D") {
+        return None;
+    }
+    let _ = s.set_read_timeout(Some(Duration::from_secs(900)));
+    Some(s)
 }
 
 enum Backend {

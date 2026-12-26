@@ -21,7 +21,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
     match tab {
         Ribbon::Gestionar => vec![
             Panel { title: "Limpieza", cols: vec![Large(I::Purge, "Purgar capas", "PURGAR"), Large(I::Rotate, "Recalcular todo", "RECALCULAR")] },
-            Panel { title: "Normas y capas", cols: vec![Large(I::Layers, "Administrador de capas", "CAPA"), Large(I::Settings, "Configuración del dibujo", "CONFIG")] },
+            Panel { title: "Normas y capas", cols: vec![Large(I::Layers, "Administrador de capas", "CAPA"), Large(I::Settings, "Configuración del dibujo", "CONFIG"), Large(I::Entities, "Referencias a objetos", "REFENT")] },
             Panel { title: "Aplicaciones", cols: vec![Large(I::Dwg, "Convertidor DWG", "CONVERTIDORDWG"), Large(I::CommandLine, "Línea de comandos", "LINEACOMANDOS")] },
         ],
         Ribbon::Topografia => vec![
@@ -55,7 +55,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
             Panel { title: "Aprender", cols: vec![Large(I::Sample, "Proyecto de ejemplo", "EJEMPLO")] },
         ],
         Ribbon::Inicio => vec![
-            Panel { title: "Paletas", cols: vec![Stack(vec![(I::Toolspace, "Toolspace", "TOOLSPACE"), (I::Properties, "Propiedades", "PROPIEDADES"), (I::View3d, "Visor 3D", "VISOR3D")])] },
+            Panel { title: "Paletas", cols: vec![Stack(vec![(I::Toolspace, "Toolspace", "TOOLSPACE"), (I::Properties, "Propiedades", "PROPIEDADES"), (I::View3d, "Vista 3D", "VISOR3D")])] },
             Panel {
                 title: "Crear datos del terreno",
                 cols: vec![
@@ -71,6 +71,8 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Large(I::Profile, "Perfil", "PERFIL"),
                     Large(I::Corridor, "Obra lineal", "CORREDOR"),
                     Stack(vec![(I::Assembly, "Ensamblaje", "ENSAMBLAJE"), (I::PipeNetwork, "Red de tuberías", "RED"), (I::PressureNetwork, "Red a presión", "PRESION")]),
+                    Stack(vec![(I::Junction, "Intersección", "INTERSECCION"), (I::Roundabout, "Glorieta", "GLORIETA"), (I::Superelevation, "Peralte", "PERALTE")]),
+                    Stack(vec![(I::Grading, "Explanación", "EXPLANACION"), (I::Parcel, "Lote y linderos", "LOTE"), (I::SplitParcel, "Dividir lote", "DIVIDIRLOTE")]),
                 ],
             },
             Panel {
@@ -82,6 +84,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                 cols: vec![
                     Stack(vec![(I::Line, "Línea", "LINEA"), (I::Polyline, "Polilínea", "PLINEA"), (I::Circle, "Círculo", "CIRCULO")]),
                     Stack(vec![(I::Arc, "Arco", "ARCO"), (I::Rect, "Rectángulo", "RECTANGULO"), (I::Polygon, "Polígono", "POLIGONO")]),
+                    Stack(vec![(I::Hatch, "Sombreado", "SOMBREADO"), (I::Ellipse, "Elipse", "ELIPSE"), (I::Spline, "Spline", "SPLINE")]),
                 ],
             },
             Panel {
@@ -92,25 +95,30 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Stack(vec![(I::Fillet, "Empalme", "EMPALME"), (I::Mirror, "Simetría", "SIMETRIA"), (I::Erase, "Borrar", "BORRAR")]),
                 ],
             },
-            Panel { title: "Anotación", cols: vec![Stack(vec![(I::Text, "Texto", "TEXTO"), (I::Dim, "Cota", "COTA"), (I::Report, "Tabla de curvas", "TABLACURVAS")])] },
+            Panel { title: "Anotación", cols: vec![Stack(vec![(I::Text, "Texto", "TEXTO"), (I::Dim, "Cota", "COTA"), (I::Leader, "Directriz", "DIRECTRIZ")])] },
             Panel { title: "Capas", cols: vec![Large(I::Layers, "Propiedades de capa", "CAPA"), LayerCombo] },
         ],
         Ribbon::Insertar => vec![
             Panel {
                 title: "Importar",
                 cols: vec![
-                    Large(I::ImportPoints, "Puntos desde archivo", "IMPORTARPUNTOS"),
+                    Large(I::ImportPoints, "Puntos", "IMPORTARPUNTOS"),
                     Large(I::Dwg, "Dibujo DWG", "ABRIRDWG"),
                     Large(I::Dxf, "Dibujo DXF", "IMPORTARDXF"),
                     Large(I::LandXml, "LandXML", "IMPORTARLANDXML"),
                 ],
             },
-            Panel { title: "Datos de superficie", cols: vec![Stack(vec![(I::Breakline, "Línea de quiebre", "QUIEBRE"), (I::Boundary, "Contorno", "CONTORNO"), (I::Points, "Desde entidades", "DESDEDXF")])] },
-            Panel { title: "Ejemplo", cols: vec![Large(I::Sample, "Proyecto de ejemplo", "EJEMPLO")] },
+            Panel { title: "Mapa en línea", cols: vec![Large(I::Satellite, "Foto satelital", "MAPA SATELITE"), Stack(vec![(I::Satellite, "Satélite con calles", "MAPA HIBRIDO"), (I::Xref, "Ubicar con un punto", "MAPA UBICAR"), (I::Image, "Fijar imagen", "MAPA FIJAR")])] },
+            Panel { title: "Referencia", cols: vec![Large(I::Xref, "Enlazar dibujo", "ENLAZARX"), Large(I::Image, "Imagen u ortofoto", "ENLAZARIMG"), Large(I::PointCloud, "Nube de puntos", "NUBEPUNTOS"), Stack(vec![(I::Xref, "Referencias", "REFX"), (I::PointCloud, "Nubes y terreno", "NUBES")])] },
+            Panel { title: "Bloque", cols: vec![Large(I::InsertBlock, "Insertar", "INSERTAR"), Stack(vec![(I::Block, "Crear bloque", "BLOQUE"), (I::EditBlock, "Editar bloque", "EDITARBLOQUE"), (I::Block, "Bloques y atributos", "BLOQUES")])] },
+            Panel { title: "Datos de superficie", cols: vec![Stack(vec![(I::Breakline, "Línea de quiebre", "QUIEBRE"), (I::Boundary, "Contorno", "CONTORNO"), (I::Points, "Desde entidades", "DESDEDXF")]), Large(I::Surface, "Curvas del plano", "TERRENOPLANO")] },
+            Panel { title: "Ejemplo", cols: vec![Large(I::Sample, "Abrir ejemplo", "EJEMPLO")] },
         ],
         Ribbon::Anotar => vec![
-            Panel { title: "Texto y cotas", cols: vec![Large(I::Text, "Texto", "TEXTO"), Large(I::Dim, "Cota alineada", "COTA")] },
-            Panel { title: "Etiquetas y tablas", cols: vec![Stack(vec![(I::Report, "Tabla de curvas", "TABLACURVAS"), (I::Report, "Tabla de PVI", "TABLAPVI"), (I::Settings, "Etiquetas de puntos", "CONFIG")])] },
+            Panel { title: "Texto y cotas", cols: vec![Large(I::Text, "Texto", "TEXTO"), Large(I::Dim, "Cota alineada", "COTA"), Large(I::Leader, "Directriz", "DIRECTRIZ"), Large(I::Cloud, "Nube de revisión", "NUBE")] },
+            Panel { title: "Etiquetas que se actualizan", cols: vec![Large(I::LabelStyle, "Estilos de etiqueta", "ESTILOETIQUETA"), Stack(vec![(I::Spot, "Cota de superficie", "ETIQUETA COTA"), (I::StationOffset, "Abscisa y desplaz.", "ETIQUETA ABSCISA")]), Stack(vec![(I::LabelTag, "Rumbo y distancia", "ETIQUETA LINDERO"), (I::Area, "Área de lote", "ETIQUETA AREA")])] },
+            Panel { title: "Tablas en el dibujo", cols: vec![Stack(vec![(I::Table, "Elementos de curva", "INSERTARTABLA CURVAS"), (I::Table, "Coordenadas de puntos", "INSERTARTABLA PUNTOS"), (I::Table, "Cuadro de linderos", "TABLALINDEROS")]), Stack(vec![(I::Table, "Tuberías", "INSERTARTABLA TUBOS"), (I::Table, "Pozos", "INSERTARTABLA POZOS")])] },
+            Panel { title: "Informes y etiquetas", cols: vec![Stack(vec![(I::Report, "Informe de curvas", "TABLACURVAS"), (I::Report, "Informe de PVI", "TABLAPVI"), (I::Settings, "Etiquetas de puntos", "CONFIG")])] },
             Panel { title: "Escala de anotación", cols: vec![Large(I::Settings, "Configuración del dibujo", "CONFIG")] },
         ],
         Ribbon::Modificar => vec![
@@ -121,6 +129,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Large(I::AlignEdit, "Alineamiento", "EDITARALIN"),
                     Large(I::Profile, "Perfil", "PERFIL"),
                     Stack(vec![(I::Assembly, "Ensamblaje", "ENSAMBLAJE"), (I::Corridor, "Obra lineal", "CORREDOR"), (I::AlignPoly, "Alin. desde polilínea", "ALINPOL")]),
+                    Large(I::Superelevation, "Peralte", "PERALTE"),
                 ],
             },
             Panel { title: "Redes", cols: vec![Large(I::PipeNetwork, "Red de tuberías", "RED"), Large(I::PressureNetwork, "Red a presión", "PRESION")] },
@@ -137,6 +146,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Stack(vec![(I::Offset, "Desfase", "DESFASE"), (I::Trim, "Recortar", "RECORTAR"), (I::Extend, "Alargar", "ALARGAR")]),
                     Stack(vec![(I::Fillet, "Empalme", "EMPALME"), (I::Break, "Partir", "PARTIR"), (I::Join, "Unir", "UNIR")]),
                     Stack(vec![(I::Explode, "Descomponer", "DESCOMPONER"), (I::ArrayRect, "Matriz rectangular", "MATRIZ"), (I::ArrayPolar, "Matriz polar", "MATRIZPOLAR")]),
+                    Stack(vec![(I::Stretch, "Estirar", "ESTIRAR"), (I::AlignObj, "Alinear", "ALINEAR"), (I::Chamfer, "Chaflán", "CHAFLAN")]),
                 ],
             },
             Panel { title: "Regenerar", cols: vec![Large(I::Rotate, "Recalcular todo", "RECALCULAR")] },
@@ -150,7 +160,7 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
                     Stack(vec![(I::IdPoint, "ID de punto", "ID"), (I::List, "Listar", "LISTAR")]),
                 ],
             },
-            Panel { title: "Análisis de flujo", cols: vec![Large(I::WaterDrop, "Gota de agua", "GOTAAGUA")] },
+            Panel { title: "Análisis de flujo", cols: vec![Large(I::WaterDrop, "Gota de agua", "GOTAAGUA"), Large(I::Catchment, "Cuenca aportante", "CUENCA")] },
             Panel {
                 title: "Volúmenes y materiales",
                 cols: vec![Large(I::Volumes, "Volúmenes de superficie", "PROPSUP"), Large(I::SectionView, "Volúmenes por secciones", "SECCIONES"), Large(I::Quantities, "Cantidades", "CANTIDADES")],
@@ -159,11 +169,11 @@ fn panels(tab: Ribbon) -> Vec<Panel> {
         ],
         Ribbon::Vista => vec![
             Panel { title: "Navegar", cols: vec![Large(I::Pan, "Encuadre", "ENCUADRE"), Large(I::ZoomExtents, "Extensión", "ZE"), Large(I::ZoomWindow, "Ventana", "ZW")] },
-            Panel { title: "Visualización", cols: vec![Large(I::View3d, "Visor 3D", "VISOR3D"), Large(I::Grid, "Rejilla", "REJILLA")] },
+            Panel { title: "Visualización", cols: vec![Large(I::Satellite, "Foto satelital", "MAPA SATELITE"), Large(I::View3d, "Vista 3D", "VISOR3D"), Stack(vec![(I::Polyline, "Altura de objeto", "ALTURAOBJETO"), (I::Move, "Elevar a una cota", "ELEVAR")]), Large(I::Grid, "Rejilla", "REJILLA")] },
             Panel { title: "Paletas", cols: vec![Stack(vec![(I::Toolspace, "Toolspace", "TOOLSPACE"), (I::Properties, "Propiedades", "PROPIEDADES"), (I::CommandLine, "Línea de comandos", "LINEACOMANDOS")])] },
         ],
         Ribbon::Salida => vec![
-            Panel { title: "Trazar", cols: vec![Large(I::Plot, "Presentaciones y PDF", "PLANO")] },
+            Panel { title: "Trazar", cols: vec![Large(I::Plot, "Presentaciones y PDF", "PLANO"), Large(I::Sheets, "Hojas planta-perfil", "PLANTAPERFIL")] },
             Panel {
                 title: "Exportar",
                 cols: vec![Large(I::Dwg, "DWG", "GUARDARDWG"), Large(I::Dxf, "DXF", "EXPORTARDXF"), Large(I::LandXml, "LandXML", "EXPORTARLANDXML"), Large(I::Csv, "Puntos CSV", "EXPORTARPUNTOS")],
@@ -229,7 +239,8 @@ pub fn title_row(app: &mut App, ui: &mut egui::Ui) {
                 (Icon::ImportPoints, "Importar puntos…", "IMPORTARPUNTOS"),
                 (Icon::Dwg, "Abrir DWG…", "ABRIRDWG"),
                 (Icon::Dwg, "Guardar como DWG…", "GUARDARDWG"),
-                (Icon::Dxf, "Importar DXF…", "IMPORTARDXF"),
+                (Icon::Dwg, "Insertar DWG en este dibujo…", "INSERTARDWG"),
+                (Icon::Dxf, "Insertar DXF en este dibujo…", "IMPORTARDXF"),
                 (Icon::LandXml, "Importar LandXML…", "IMPORTARLANDXML"),
                 (Icon::Dxf, "Exportar DXF…", "EXPORTARDXF"),
                 (Icon::LandXml, "Exportar LandXML…", "EXPORTARLANDXML"),
@@ -243,6 +254,19 @@ pub fn title_row(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
             ui.separator();
+            let rec = app.recent.clone();
+            ui.menu_button("Recientes", |ui| {
+                if rec.is_empty() {
+                    ui.label(RichText::new("Ninguno todavía").color(theme::MUTED));
+                }
+                for p in &rec {
+                    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    if ui.add_enabled(p.exists(), egui::Button::new(name)).on_hover_text(p.display().to_string()).clicked() {
+                        app.open_path(p.clone());
+                        ui.close();
+                    }
+                }
+            });
             if ui.button("Salir de Cota 3D").clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -317,70 +341,136 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    // paneles
+    // paneles: los que no caben se pliegan en un botón con su título, como en Civil 3D
     let mut cmd: Option<&'static str> = None;
     egui::Frame::default().fill(theme::RIBBON).inner_margin(egui::Margin::symmetric(4, 3)).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        egui::ScrollArea::horizontal().id_salt("ribbon_panels").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                for p in panels(app.ribbon) {
+        let avail = ui.available_width();
+        let list = panels(app.ribbon);
+        let tab = app.ribbon;
+        let width = |app: &App, i: usize| app.ribbon_w.get(&(tab, i)).copied().unwrap_or(120.0);
+        let mut folded = vec![false; list.len()];
+        let mut total: f32 = (0..list.len()).map(|i| width(app, i) + 9.0).sum();
+        for i in FOLD_ORDER.iter().copied().filter(|i| *i < list.len()).chain((0..list.len()).rev()) {
+            if total <= avail {
+                break;
+            }
+            if !folded[i] && width(app, i) > FOLDED_W {
+                folded[i] = true;
+                total -= width(app, i) - FOLDED_W;
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (i, p) in list.iter().enumerate() {
+                if folded[i] {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            ui.set_height(CONTENT_H);
-                            for c in &p.cols {
-                                match c {
-                                    Col::Large(ic, l, k) => {
-                                        if large_button(ui, *ic, l, k) {
-                                            cmd = Some(k);
-                                        }
-                                    }
-                                    Col::Stack(items) => {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
-                                            for (ic, l, k) in items {
-                                                if small_button(ui, *ic, l, k) {
-                                                    cmd = Some(k);
-                                                }
-                                            }
-                                        });
-                                    }
-                                    Col::LayerCombo => {
-                                        ui.vertical(|ui| {
-                                            ui.add_space(4.0);
-                                            let cur = app.doc.current_layer.clone();
-                                            let names: Vec<(String, u8, bool)> = app.doc.layers.iter().map(|l| (l.name.clone(), l.color, l.on)).collect();
-                                            egui::ComboBox::from_id_salt("rib_layer").width(170.0).selected_text(&cur).show_ui(ui, |ui| {
-                                                for (n, c, on) in names {
-                                                    let t = RichText::new(if on { n.clone() } else { format!("{} (apagada)", n) }).color(theme::rgb(cota_core::cad::aci_rgb(c)));
-                                                    if ui.selectable_label(n == cur, t).clicked() {
-                                                        app.doc.current_layer = n;
-                                                    }
-                                                }
-                                            });
-                                            ui.add_space(4.0);
-                                            ui.label(RichText::new("Capa actual").color(theme::MUTED).size(11.0));
-                                        });
-                                    }
-                                }
+                        let resp = folded_button(ui, first_icon(p), p.title);
+                        egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                            if let Some(c) = panel_body(app, ui, p) {
+                                cmd = Some(c);
+                                ui.close();
                             }
                         });
+                    });
+                } else {
+                    let r = ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if let Some(c) = panel_body(app, ui, p) {
+                            cmd = Some(c);
+                        }
                         // título del panel
                         let w = ui.min_rect().width().max(60.0);
                         let (tr, _) = ui.allocate_exact_size(egui::vec2(w, 17.0), Sense::hover());
                         ui.painter().rect_filled(tr, 0.0, theme::RIBBON_TITLE);
                         ui.painter().text(tr.center(), egui::Align2::CENTER_CENTER, p.title, egui::FontId::proportional(11.0), theme::MUTED);
                     });
-                    // separador entre paneles
-                    let (sr, _) = ui.allocate_exact_size(egui::vec2(9.0, CONTENT_H + 17.0), Sense::hover());
-                    ui.painter().line_segment([sr.center_top() + egui::vec2(0.0, 4.0), sr.center_bottom() - egui::vec2(0.0, 4.0)], Stroke::new(1.0, theme::BORDER));
+                    let w = r.response.rect.width();
+                    if app.ribbon_w.insert((tab, i), w).map(|o| (o - w).abs() > 0.5).unwrap_or(true) {
+                        ui.ctx().request_repaint();
+                    }
                 }
-            });
+                // separador entre paneles
+                let (sr, _) = ui.allocate_exact_size(egui::vec2(9.0, CONTENT_H + 17.0), Sense::hover());
+                ui.painter().line_segment([sr.center_top() + egui::vec2(0.0, 4.0), sr.center_bottom() - egui::vec2(0.0, 4.0)], Stroke::new(1.0, theme::BORDER));
+            }
         });
     });
     if let Some(c) = cmd {
         crate::commands::run(app, c);
     }
+}
+
+/// Orden en que se pliegan los paneles cuando falta ancho (índices de la pestaña Inicio; en las demás, de
+/// derecha a izquierda).
+const FOLD_ORDER: [usize; 2] = [0, 3];
+const FOLDED_W: f32 = 78.0;
+
+fn first_icon(p: &Panel) -> Icon {
+    match p.cols.first() {
+        Some(Col::Large(i, ..)) => *i,
+        Some(Col::Stack(v)) => v.first().map(|x| x.0).unwrap_or(Icon::Settings),
+        _ => Icon::Layers,
+    }
+}
+
+fn folded_button(ui: &mut egui::Ui, ic: Icon, title: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(FOLDED_W, CONTENT_H + 17.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect.shrink(1.0), 3.0, theme::HOVER);
+    }
+    icons::paint(ui.painter(), egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.top() + 20.0), egui::vec2(28.0, 28.0)), ic);
+    let mut job = egui::text::LayoutJob::simple(title.to_string(), egui::FontId::proportional(11.0), theme::TEXT, FOLDED_W - 8.0);
+    job.halign = egui::Align::Center;
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(egui::pos2(rect.center().x, rect.top() + 38.0), g, theme::TEXT);
+    let c = egui::pos2(rect.center().x, rect.bottom() - 6.0);
+    ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-4.0, -2.0), c + egui::vec2(4.0, -2.0), c + egui::vec2(0.0, 3.0)], theme::MUTED, Stroke::NONE));
+    resp.on_hover_text(title)
+}
+
+fn panel_body(app: &mut App, ui: &mut egui::Ui, p: &Panel) -> Option<&'static str> {
+    let mut cmd = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.set_height(CONTENT_H);
+        for c in &p.cols {
+            match c {
+                Col::Large(ic, l, k) => {
+                    if large_button(ui, *ic, l, k) {
+                        cmd = Some(*k);
+                    }
+                }
+                Col::Stack(items) => {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        for (ic, l, k) in items {
+                            if small_button(ui, *ic, l, k) {
+                                cmd = Some(*k);
+                            }
+                        }
+                    });
+                }
+                Col::LayerCombo => {
+                    ui.vertical(|ui| {
+                        ui.add_space(4.0);
+                        let cur = app.doc.current_layer.clone();
+                        egui::ComboBox::from_id_salt("rib_layer").width(170.0).selected_text(&cur).show_ui(ui, |ui| {
+                            let names: Vec<(String, u8, bool)> = app.doc.layers.iter().map(|l| (l.name.clone(), l.color, l.on)).collect();
+                            for (n, c, on) in names {
+                                let t = RichText::new(if on { n.clone() } else { format!("{} (apagada)", n) }).color(theme::rgb(cota_core::cad::aci_rgb(c)));
+                                if ui.selectable_label(n == cur, t).clicked() {
+                                    app.doc.current_layer = n;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Capa actual").color(theme::MUTED).size(11.0));
+                    });
+                }
+            }
+        }
+    });
+    cmd
 }

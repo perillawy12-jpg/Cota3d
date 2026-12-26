@@ -8,6 +8,9 @@ use cota_core::edit;
 use cota_core::geom::{BBox, P2, P3};
 use egui::RichText;
 
+/// Máximo de objetos que crea una matriz.
+const MAX_COPIES: f64 = 200_000.0;
+
 impl App {
     /// Entidad CAD bajo el cursor (tolerancia de 8 px).
     pub fn pick_entity(&self, p: P2) -> Option<u64> {
@@ -56,15 +59,15 @@ impl App {
         let old = self.doc.entities.remove(idx);
         for g in geoms {
             let nid = self.doc.new_id();
-            self.doc.entities.push(Entity { id: nid, layer: old.layer.clone(), color: old.color, geom: g });
+            self.doc.entities.push(Entity { id: nid, layer: old.layer.clone(), color: old.color, geom: g, z: old.z, thick: old.thick });
         }
         self.selection.retain(|o| *o != ObjRef::Entity(id));
     }
 
     fn add_like(&mut self, like: u64, g: Geometry) -> u64 {
-        let (layer, color) = self.entity(like).map(|e| (e.layer.clone(), e.color)).unwrap_or((self.doc.current_layer.clone(), None));
+        let (layer, color, z, thick) = self.entity(like).map(|e| (e.layer.clone(), e.color, e.z, e.thick)).unwrap_or((self.doc.current_layer.clone(), None, 0.0, 0.0));
         let nid = self.doc.new_id();
-        self.doc.entities.push(Entity { id: nid, layer, color, geom: g });
+        self.doc.entities.push(Entity { id: nid, layer, color, geom: g, z, thick });
         nid
     }
 
@@ -209,6 +212,10 @@ impl App {
             }
             Tool::ArrayPolar { n, total } => {
                 let ids: Vec<u64> = self.selection.iter().filter_map(|o| if let ObjRef::Entity(i) = o { Some(*i) } else { None }).collect();
+                if *n as f64 * ids.len() as f64 > MAX_COPIES {
+                    self.warn(format!("Demasiadas copias: el máximo es {:.0}", MAX_COPIES));
+                    return false;
+                }
                 let angs = edit::array_polar(*n, total.to_radians());
                 self.checkpoint();
                 for id in &ids {
@@ -244,7 +251,7 @@ impl App {
             }
             Tool::WaterDrop => {
                 let mut made = false;
-                for s in self.doc.surfaces.clone() {
+                for s in self.doc.surfaces.clone().iter() {
                     let path = s.tin.water_drop(p, 0.5);
                     if path.len() >= 2 {
                         self.checkpoint();
@@ -252,7 +259,7 @@ impl App {
                         let nid = self.doc.new_id();
                         let (z0, z1) = (path[0].z, path.last().unwrap().z);
                         let len: f64 = path.windows(2).map(|w| w[0].xy().dist(w[1].xy())).sum();
-                        self.doc.entities.push(Entity { id: nid, layer: "C-HIDR-GOTA".into(), color: None, geom: Geometry::Polyline3d { pts: path, closed: false } });
+                        self.doc.entities.push(Entity { id: nid, layer: "C-HIDR-GOTA".into(), color: None, geom: Geometry::Polyline3d { pts: path, closed: false }, z: 0.0, thick: 0.0 });
                         self.log.push((theme::ACCENT, format!("{}: recorrido {:.1} m, de {:.2} a {:.2} (desnivel {:.2} m)", s.name, len, z0, z1, z0 - z1)));
                         made = true;
                         break;
@@ -297,6 +304,10 @@ impl App {
         let mut n = 0;
         self.checkpoint();
         for id in ids {
+            if let Some(v) = self.doc.explode_insert(id) {
+                n += v.len();
+                continue;
+            }
             let g = self.entity(id).map(|e| e.geom.clone());
             if let Some(parts) = g.as_ref().and_then(edit::explode) {
                 n += parts.len();
@@ -311,6 +322,11 @@ impl App {
         let ids: Vec<u64> = self.selection.iter().filter_map(|o| if let ObjRef::Entity(i) = o { Some(*i) } else { None }).collect();
         if ids.is_empty() {
             self.warn("Seleccione primero los objetos");
+            return;
+        }
+        // tope: una matriz mal escrita (MATRIZ 1e9) agotaba la memoria y cerraba el programa
+        if (rows as f64) * (cols as f64) * ids.len() as f64 > MAX_COPIES || rows == 0 || cols == 0 {
+            self.warn(format!("La matriz {}×{} no es válida: el máximo es {:.0} copias en total", rows, cols, MAX_COPIES));
             return;
         }
         let offs = edit::array_rect(rows, cols, dx, dy);
@@ -388,7 +404,7 @@ impl App {
             let layer = format!("V-FIG-{}", code);
             self.doc.ensure_layer(&layer, 4);
             let nid = self.doc.new_id();
-            self.doc.entities.push(Entity { id: nid, layer, color: None, geom: Geometry::Polyline3d { pts: pts.clone(), closed: *closed } });
+            self.doc.entities.push(Entity { id: nid, layer, color: None, geom: Geometry::Polyline3d { pts: pts.clone(), closed: *closed }, z: 0.0, thick: 0.0 });
         }
         self.changed();
         self.info(format!("{} figuras creadas por código ({}) en capas V-FIG-*", figs.len(), codes.join(", ")));
@@ -416,7 +432,7 @@ impl App {
         for (i, l) in lines.into_iter().enumerate() {
             let layer = if i == 1 { "C-RAIL-EJE" } else { "C-RAIL-RIEL" };
             let nid = self.doc.new_id();
-            self.doc.entities.push(Entity { id: nid, layer: layer.into(), color: None, geom: Geometry::Polyline { pts: l, closed: false, elevation: 0.0 } });
+            self.doc.entities.push(Entity { id: nid, layer: layer.into(), color: None, geom: Geometry::Polyline { pts: l, closed: false, elevation: 0.0 }, z: 0.0, thick: 0.0 });
         }
         self.changed();
         self.info(format!("Líneas de riel de «{}» (trocha {:.0} mm)", a.name, gauge));
@@ -618,7 +634,7 @@ pub fn traverse_dlg(app: &mut App, ctx: &egui::Context) {
             app.doc.add_points(pts);
             app.doc.ensure_layer("V-POLIGONAL", 6);
             let nid = app.doc.new_id();
-            app.doc.entities.push(Entity { id: nid, layer: "V-POLIGONAL".into(), color: None, geom: Geometry::Polyline3d { pts: r.adjusted.clone(), closed: false } });
+            app.doc.entities.push(Entity { id: nid, layer: "V-POLIGONAL".into(), color: None, geom: Geometry::Polyline3d { pts: r.adjusted.clone(), closed: false }, z: 0.0, thick: 0.0 });
             app.changed();
             app.info(format!("Poligonal creada: {} puntos", r.adjusted.len()));
         }

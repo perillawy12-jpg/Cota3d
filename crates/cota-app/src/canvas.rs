@@ -47,6 +47,66 @@ fn draw_text(painter: &egui::Painter, xf: &Xf, p: P2, h: f64, rot: f64, s: &str,
     painter.add(Shape::Text(egui::epaint::TextShape::new(pos, galley, color).with_angle(ang)));
 }
 
+fn draw_prim(painter: &egui::Painter, xf: &Xf, pr: &cota_core::cad::Prim, selected: bool, hovered: bool) {
+    let col = if selected {
+        theme::SELECT
+    } else if hovered {
+        theme::rgb(pr.color).lerp_to_gamma(Color32::WHITE, 0.35)
+    } else {
+        theme::rgb(pr.color)
+    };
+    let w = if selected { pr.width + 1.2 } else if hovered { pr.width + 1.6 } else { pr.width };
+    match &pr.kind {
+        PrimKind::Poly { pts, closed } => {
+            if pts.len() < 2 {
+                return;
+            }
+            let sp: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
+            if *closed {
+                painter.add(Shape::closed_line(sp, Stroke::new(w, col)));
+            } else {
+                painter.add(Shape::line(sp, Stroke::new(w, col)));
+            }
+        }
+        PrimKind::Tri { .. } => {}
+        PrimKind::Image { path, quad } => crate::textures::paint(painter, path, quad.map(|q| xf.to_screen(q)), (selected || hovered).then_some(col)),
+        PrimKind::Circle { c, r } => {
+            let rr = (*r * xf.scale) as f32;
+            painter.add(Shape::circle_stroke(xf.to_screen(*c), rr.max(1.5), Stroke::new(w, col)));
+        }
+        PrimKind::Marker { p } => {
+            let s = xf.to_screen(*p);
+            let k = if selected { 5.0 } else { 3.5 };
+            painter.line_segment([s + egui::vec2(-k, -k), s + egui::vec2(k, k)], Stroke::new(1.2, col));
+            painter.line_segment([s + egui::vec2(-k, k), s + egui::vec2(k, -k)], Stroke::new(1.2, col));
+        }
+        PrimKind::Text { p, h, rot, s, align } => draw_text(painter, xf, *p, *h, *rot, s, *align, col),
+    }
+}
+
+/// Punto y objeto de cada pinzamiento de la selección.
+fn grips_of(app: &App) -> Vec<(ObjRef, usize, P2)> {
+    let mut out = Vec::new();
+    for o in app.selection.iter().take(200) {
+        let v: Vec<P2> = match o {
+            ObjRef::Entity(id) => app.scene.ent.get(id).and_then(|i| app.doc.entities.get(*i)).map(|e| cota_core::edit::grips(&e.geom)).unwrap_or_default(),
+            ObjRef::Tag(id) => app.doc.tags.iter().find(|t| t.id == *id).map(|t| vec![t.text, t.at]).unwrap_or_default(),
+            ObjRef::Alignment(id) => app.doc.alignment(*id).map(|a| a.pis.iter().map(|p| p.p).collect()).unwrap_or_default(),
+            ObjRef::Point(n) => app.doc.points.iter().find(|p| p.number == *n).map(|p| vec![p.xy()]).unwrap_or_default(),
+            ObjRef::Structure(n, s) => app.doc.pipe_networks.iter().find(|x| x.id == *n).and_then(|x| x.structure(*s)).map(|s| vec![s.p]).unwrap_or_default(),
+            ObjRef::PNode(n, s) => app.doc.pressure_networks.iter().find(|x| x.id == *n).and_then(|x| x.node(*s)).map(|s| vec![s.p]).unwrap_or_default(),
+            ObjRef::ProfileView(id) => app.doc.profile_views.iter().find(|v| v.id == *id).map(|v| vec![v.origin]).unwrap_or_default(),
+            ObjRef::SectionView(id) => app.doc.section_views.iter().find(|v| v.id == *id).map(|v| vec![v.origin]).unwrap_or_default(),
+            _ => vec![],
+        };
+        out.extend(v.into_iter().take(300).enumerate().map(|(i, p)| (*o, i, p)));
+        if out.len() > 1000 {
+            break;
+        }
+    }
+    out
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     egui::Panel::bottom("layout_tabs").frame(egui::Frame::default().fill(theme::TABSTRIP).inner_margin(egui::Margin { left: 6, right: 6, top: 0, bottom: 2 })).show(ui, |ui| crate::paper::layout_tabs(app, ui));
     if let Some(lid) = app.active_layout {
@@ -56,14 +116,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         app.active_layout = None;
     }
+    if app.view3d.open {
+        crate::view3d::show(app, ui);
+        return;
+    }
     app.refresh_cache();
     let (resp, painter) = ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
     let rect = resp.rect;
-    if let Some(b) = app.zoom_request.take() {
+    // si el lienzo cambia de tamaño justo después de encuadrar (al abrir, los paneles aún se acomodan), se
+    // vuelve a encuadrar mientras el usuario no haya tocado la vista
+    app.fitted = app.fitted.take().filter(|f| f.2 == app.view.center && f.3 == app.view.scale);
+    let refit = app.fitted.as_ref().filter(|f| f.1 != rect).map(|f| f.0);
+    if let Some(b) = app.zoom_request.take().or(refit) {
         let w = b.width().max(1.0);
         let h = b.height().max(1.0);
         app.view.center = b.center();
         app.view.scale = ((rect.width() as f64 / w).min(rect.height() as f64 / h) * 0.92).clamp(1e-4, 1e5);
+        app.fitted = Some((b, rect, app.view.center, app.view.scale));
+        ui.ctx().request_repaint();
     }
     // zoom con rueda
     if resp.hovered() {
@@ -89,8 +159,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let painter = painter.with_clip_rect(rect);
     let wr = xf.world_rect();
 
+    let map_ok = crate::basemap::paint(app, &painter, &xf);
     // cuadrícula
-    if app.grid {
+    if app.grid && app.doc.basemap.is_none() {
         let step = cota_core::project::nice_step(60.0 / xf.scale);
         let mut x = (wr.min.x / step).floor() * step;
         let gc = Color32::from_rgb(0x26, 0x2C, 0x34);
@@ -105,64 +176,51 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
 
-    // primitivas: primero los rellenos de análisis en una sola malla
-    let mut mesh = egui::Mesh::default();
-    for pr in &app.prims {
-        if let PrimKind::Tri { pts } = &pr.kind {
-            if !pr.bbox().intersects(&wr) {
-                continue;
-            }
-            let c = theme::rgb(pr.color).linear_multiply(0.75);
-            let base = mesh.vertices.len() as u32;
-            for q in pts {
-                mesh.colored_vertex(xf.to_screen(*q), c);
-            }
-            mesh.add_triangle(base, base + 1, base + 2);
-        }
-    }
-    if !mesh.vertices.is_empty() {
-        painter.add(Shape::mesh(mesh));
-    }
-    let sel = &app.selection;
+    let sel: std::collections::HashSet<ObjRef> = app.selection.iter().copied().collect();
     let hov = app.hovered;
-    for pr in &app.prims {
-        if !pr.bbox().intersects(&wr) {
-            continue;
+    let vis = app.scene.query(&wr);
+    // en dibujos grandes, una sola malla que se reutiliza mientras no cambie la vista
+    let fast = vis.len() > 12_000;
+    // las fotos van debajo de todo, también de los rellenos
+    let n_img = vis.iter().take_while(|i| matches!(app.prims[**i as usize].kind, PrimKind::Image { .. })).count();
+    for pr in vis[..n_img].iter().map(|i| &app.prims[*i as usize]) {
+        let s = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
+        draw_prim(&painter, &xf, pr, s, false);
+    }
+    let vis = &vis[n_img..];
+    if fast {
+        let (mesh, texts) = app.scene.big_mesh(&app.prims, &xf, vis);
+        painter.add(Shape::Mesh(mesh));
+        for i in texts {
+            draw_prim(&painter, &xf, &app.prims[i as usize], false, false);
         }
-        let selected = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
-        let hovered = pr.owner.is_some() && pr.owner == hov && !selected;
-        let col = if selected {
-            theme::SELECT
-        } else if hovered {
-            theme::rgb(pr.color).gamma_multiply(1.0).lerp_to_gamma(Color32::WHITE, 0.35)
-        } else {
-            theme::rgb(pr.color)
-        };
-        let w = if selected { pr.width + 1.2 } else if hovered { pr.width + 1.6 } else { pr.width };
-        match &pr.kind {
-            PrimKind::Poly { pts, closed } => {
-                if pts.len() < 2 {
-                    continue;
+        // lo designado y lo que está bajo el cursor se dibuja encima
+        if !sel.is_empty() || hov.is_some() {
+            for pr in vis.iter().map(|i| &app.prims[*i as usize]).filter(|p| p.owner.map(|o| sel.contains(&o) || Some(o) == hov).unwrap_or(false)).take(30_000) {
+                let s = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
+                draw_prim(&painter, &xf, pr, s, !s);
+            }
+        }
+    } else {
+        // primero los rellenos, en una sola malla
+        let mut mesh = egui::Mesh::default();
+        for pr in vis.iter().map(|i| &app.prims[*i as usize]) {
+            if let PrimKind::Tri { pts } = &pr.kind {
+                let on = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
+                let c = if on { theme::SELECT } else { theme::rgb(pr.color) }.linear_multiply(0.75);
+                let base = mesh.vertices.len() as u32;
+                for q in pts {
+                    mesh.colored_vertex(xf.to_screen(*q), c);
                 }
-                let sp: Vec<Pos2> = pts.iter().map(|p| xf.to_screen(*p)).collect();
-                if *closed {
-                    painter.add(Shape::closed_line(sp, Stroke::new(w, col)));
-                } else {
-                    painter.add(Shape::line(sp, Stroke::new(w, col)));
-                }
+                mesh.add_triangle(base, base + 1, base + 2);
             }
-            PrimKind::Tri { .. } => {}
-            PrimKind::Circle { c, r } => {
-                let rr = (*r * xf.scale) as f32;
-                painter.add(Shape::circle_stroke(xf.to_screen(*c), rr.max(1.5), Stroke::new(w, col)));
-            }
-            PrimKind::Marker { p } => {
-                let s = xf.to_screen(*p);
-                let k = if selected { 5.0 } else { 3.5 };
-                painter.line_segment([s + egui::vec2(-k, -k), s + egui::vec2(k, k)], Stroke::new(1.2, col));
-                painter.line_segment([s + egui::vec2(-k, k), s + egui::vec2(k, -k)], Stroke::new(1.2, col));
-            }
-            PrimKind::Text { p, h, rot, s, align } => draw_text(&painter, &xf, *p, *h, *rot, s, *align, col),
+        }
+        if !mesh.vertices.is_empty() {
+            painter.add(Shape::mesh(mesh));
+        }
+        for pr in vis.iter().map(|i| &app.prims[*i as usize]) {
+            let s = pr.owner.map(|o| sel.contains(&o)).unwrap_or(false);
+            draw_prim(&painter, &xf, pr, s, pr.owner.is_some() && pr.owner == hov && !s);
         }
     }
 
@@ -171,42 +229,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     app.mouse_world = hover.map(|h| xf.to_world(h));
     app.snap_point = None;
     let mut cursor_world = app.mouse_world;
-    if let (Some(m), true) = (app.mouse_world, app.snap && app.tool != Tool::Select) {
-        let tol = 10.0 / xf.scale;
-        let mut best: Option<(f64, P2)> = None;
-        let mut consider = |p: P2| {
-            let d = p.dist(m);
-            if d < tol && best.map(|b| d < b.0).unwrap_or(true) {
-                best = Some((d, p));
-            }
-        };
-        for e in &app.doc.entities {
-            if e.bbox().intersects(&wr) {
-                for p in e.snap_points() {
-                    consider(p);
-                }
-            }
-        }
-        for p in &app.doc.points {
-            consider(p.xy());
-        }
-        for n in &app.doc.pipe_networks {
-            for s in &n.structures {
-                consider(s.p);
-            }
-        }
-        for n in &app.doc.pressure_networks {
-            for s in &n.nodes {
-                consider(s.p);
-            }
-        }
-        for a in &app.doc.alignments {
-            for pi in &a.pis {
-                consider(pi.p);
-            }
-        }
-        if let Some((_, p)) = best {
+    let needs_point = app.tool != Tool::Select && !app.tool.picks_object();
+    if let (Some(m), true) = (app.mouse_world, app.snap && (needs_point || app.grip.is_some())) {
+        let skip = app.grip.map(|g| g.0);
+        if let Some((p, k)) = crate::snap::find(app, m, 10.0 / xf.scale, last_point(&app.tool), skip) {
             app.snap_point = Some(p);
+            app.snap_kind = Some(k);
             cursor_world = Some(p);
         }
     }
@@ -226,7 +254,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(sp) = app.snap_point {
         let s = xf.to_screen(sp);
-        painter.add(Shape::closed_line(vec![s + egui::vec2(-6.0, -6.0), s + egui::vec2(6.0, -6.0), s + egui::vec2(6.0, 6.0), s + egui::vec2(-6.0, 6.0)], Stroke::new(1.5, theme::WARN)));
+        crate::snap::paint(&painter, s, app.snap_kind.unwrap_or(crate::snap::Kind::End));
     }
     // pinzamientos (grips) azules de la selección
     draw_grips(app, &painter, &xf);
@@ -253,61 +281,63 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     // objeto bajo el cursor (resaltado previo)
     app.hovered = match (app.tool == Tool::Select, app.mouse_world) {
-        (true, Some(m)) => cota_core::project::pick(&app.prims, m, 6.0 / xf.scale),
+        (true, Some(m)) if app.grip.is_none() => pick_at(app, m, 6.0 / xf.scale),
         _ => None,
     };
 
-    // selección por ventana (arrastre con botón izquierdo en modo seleccionar)
-    if app.tool == Tool::Select && resp.dragged_by(egui::PointerButton::Primary) {
-        if let (Some(start), Some(now)) = (resp.interact_pointer_pos().map(|_| ui.input(|i| i.pointer.press_origin())).flatten(), hover) {
+    // arrastre con el botón izquierdo: mover un pinzamiento o designar por ventana. El punto donde se apretó
+    // se guarda aquí porque egui ya lo ha olvidado en el cuadro en que se suelta el botón.
+    if app.tool == Tool::Select && resp.drag_started_by(egui::PointerButton::Primary) {
+        app.press = ui.input(|i| i.pointer.press_origin()).or(hover);
+        if let Some(p) = app.press {
+            app.grip = grips_of(app).into_iter().map(|g| (xf.to_screen(g.2).distance(p), g)).filter(|g| g.0 <= 9.0).min_by(|a, b| a.0.total_cmp(&b.0)).map(|g| (g.1 .0, g.1 .1));
+        }
+    }
+    if let (Some((o, i)), Some(c)) = (app.grip, cursor_world) {
+        // vista previa de cómo queda
+        if let ObjRef::Entity(id) = o {
+            if let Some(mut e) = app.scene.ent.get(&id).and_then(|i| app.doc.entities.get(*i)).cloned() {
+                cota_core::edit::move_grip(&mut e.geom, i, c);
+                for pr in cota_core::cad::entity_prims(&e, 7) {
+                    draw_prim(&painter, &xf, &pr, true, false);
+                }
+            }
+        } else if let ObjRef::Alignment(id) = o {
+            if let Some(mut a) = app.doc.alignment(id).cloned() {
+                if let Some(pi) = a.pis.get_mut(i) {
+                    pi.p = c;
+                }
+                painter.add(Shape::line(a.polyline(2.0).iter().map(|p| xf.to_screen(*p)).collect(), Stroke::new(2.0, theme::SELECT)));
+            }
+        }
+        let r = egui::Rect::from_center_size(xf.to_screen(c), egui::vec2(9.0, 9.0));
+        painter.rect_filled(r, 0.0, theme::ERROR);
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            app.press = None;
+            app.drop_grip(c);
+        }
+    } else if let (Tool::Select, Some(start), Some(now)) = (&app.tool, app.press, hover.or(ui.input(|i| i.pointer.latest_pos()))) {
+        let now = now.clamp(rect.min, rect.max);
+        let crossing = now.x < start.x;
+        if resp.dragged_by(egui::PointerButton::Primary) {
             let r = egui::Rect::from_two_pos(start, now);
-            let crossing = now.x < start.x;
             let col = if crossing { Color32::from_rgba_unmultiplied(80, 200, 120, 40) } else { Color32::from_rgba_unmultiplied(80, 140, 230, 40) };
             painter.rect_filled(r, 0.0, col);
             let bc = if crossing { Color32::from_rgb(90, 210, 120) } else { Color32::from_rgb(90, 150, 240) };
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
             if crossing {
-                let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
                 for w2 in pts.windows(2) {
-                    painter.add(Shape::dashed_line(&[w2[0], w2[1]], Stroke::new(1.0, bc), 6.0, 4.0));
+                    painter.extend(Shape::dashed_line(&[w2[0], w2[1]], Stroke::new(1.0, bc), 6.0, 4.0));
                 }
             } else {
-                painter.add(Shape::closed_line(vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], Stroke::new(1.0, bc)));
+                painter.add(Shape::line(pts.to_vec(), Stroke::new(1.0, bc)));
             }
         }
-    }
-    if app.tool == Tool::Select && resp.drag_stopped_by(egui::PointerButton::Primary) {
-        if let (Some(start), Some(now)) = (ui.input(|i| i.pointer.press_origin()), hover) {
-            let crossing = now.x < start.x;
+        if resp.drag_stopped_by(egui::PointerButton::Primary) {
+            app.press = None;
             let wb = BBox::from_points([xf.to_world(start), xf.to_world(now)]);
-            let mut found: Vec<ObjRef> = Vec::new();
-            for pr in &app.prims {
-                let Some(o) = pr.owner else { continue };
-                if matches!(pr.kind, PrimKind::Tri { .. }) || found.contains(&o) {
-                    continue;
-                }
-                let b = pr.bbox();
-                let hit = if crossing { b.intersects(&wb) } else { wb.contains(b.min) && wb.contains(b.max) };
-                if hit {
-                    found.push(o);
-                }
-            }
-            // en modo ventana, solo objetos completamente contenidos: quitar los que tengan alguna primitiva fuera
-            if !crossing {
-                found.retain(|o| app.prims.iter().filter(|p| p.owner == Some(*o)).all(|p| {
-                    let b = p.bbox();
-                    wb.contains(b.min) && wb.contains(b.max)
-                }));
-            }
-            if !ui.input(|i| i.modifiers.shift) {
-                app.selection.clear();
-            }
-            let n = found.len();
-            for o in found {
-                if !app.selection.contains(&o) {
-                    app.selection.push(o);
-                }
-            }
-            app.info(format!("{} objetos seleccionados", n));
+            let shift = ui.input(|i| i.modifiers.shift);
+            app.select_window(&wb, crossing, shift);
         }
     }
 
@@ -316,7 +346,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if let Some(c) = cursor_world {
             if app.tool == Tool::Select {
                 let tol = 6.0 / xf.scale;
-                let hit = cota_core::project::pick(&app.prims, c, tol);
+                let hit = pick_at(app, c, tol);
                 let shift = ui.input(|i| i.modifiers.shift);
                 match hit {
                     Some(o) => {
@@ -356,71 +386,62 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         painter.rect_filled(r, 4.0, Color32::from_black_alpha(150));
         painter.galley(r.min + egui::vec2(8.0, 4.0), g, theme::TEXT);
     }
+    crate::basemap::credits(app, &painter, rect);
     overlays(app, ui, &painter, rect, &xf);
+    crate::basemap::bar(app, ui, rect, map_ok);
+    app.start_screen(ui, rect);
+}
+
+/// Objeto bajo el cursor.
+fn pick_at(app: &App, m: P2, tol: f64) -> Option<ObjRef> {
+    let win = BBox { min: P2::new(m.x - tol, m.y - tol), max: P2::new(m.x + tol, m.y + tol) };
+    cota_core::project::pick(app.scene.query(&win).into_iter().map(|i| &app.prims[i as usize]), m, tol)
 }
 
 /// Pinzamientos azules sobre los objetos seleccionados.
 fn draw_grips(app: &App, painter: &egui::Painter, xf: &Xf) {
-    let mut pts: Vec<P2> = Vec::new();
-    for o in &app.selection {
-        match o {
-            ObjRef::Entity(id) => {
-                if let Some(e) = app.doc.entities.iter().find(|e| e.id == *id) {
-                    pts.extend(e.snap_points().into_iter().take(60));
-                }
-            }
-            ObjRef::Alignment(id) => {
-                if let Some(a) = app.doc.alignment(*id) {
-                    pts.extend(a.pis.iter().map(|p| p.p));
-                }
-            }
-            ObjRef::Point(n) => {
-                if let Some(p) = app.doc.points.iter().find(|p| p.number == *n) {
-                    pts.push(p.xy());
-                }
-            }
-            ObjRef::Structure(nid, sid) => {
-                if let Some(s) = app.doc.pipe_networks.iter().find(|n| n.id == *nid).and_then(|n| n.structure(*sid)) {
-                    pts.push(s.p);
-                }
-            }
-            ObjRef::Pipe(nid, pid) => {
-                if let Some(n) = app.doc.pipe_networks.iter().find(|n| n.id == *nid) {
-                    if let Some(p) = n.pipes.iter().find(|p| p.id == *pid) {
-                        for sid in [p.from, p.to] {
-                            if let Some(s) = n.structure(sid) {
-                                pts.push(s.p);
-                            }
-                        }
-                    }
-                }
-            }
-            ObjRef::PNode(nid, sid) => {
-                if let Some(s) = app.doc.pressure_networks.iter().find(|n| n.id == *nid).and_then(|n| n.node(*sid)) {
-                    pts.push(s.p);
-                }
-            }
-            ObjRef::ProfileView(id) => {
-                if let Some(v) = app.doc.profile_views.iter().find(|v| v.id == *id) {
-                    pts.push(v.origin);
-                }
-            }
-            ObjRef::SectionView(id) => {
-                if let Some(v) = app.doc.section_views.iter().find(|v| v.id == *id) {
-                    pts.push(v.origin);
-                }
-            }
-            _ => {}
-        }
-        if pts.len() > 500 {
-            break;
-        }
-    }
-    for p in pts {
+    let mouse = app.mouse_world.map(|m| xf.to_screen(m));
+    for (_, _, p) in grips_of(app) {
         let s = xf.to_screen(p);
+        if !xf.rect.contains(s) {
+            continue;
+        }
+        let near = app.tool == Tool::Select && mouse.map(|m| m.distance(s) <= 9.0).unwrap_or(false);
         let r = egui::Rect::from_center_size(s, egui::vec2(8.0, 8.0));
-        painter.rect_filled(r, 0.0, theme::GRIP);
+        painter.rect_filled(r, 0.0, if near { theme::WARN } else { theme::GRIP });
         painter.add(Shape::closed_line(vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()], Stroke::new(1.0, Color32::from_rgb(200, 225, 255))));
+    }
+}
+
+/// ¿La primitiva toca de verdad el rectángulo?
+fn touches(pr: &cota_core::cad::Prim, r: &BBox) -> bool {
+    let seg = |a: P2, b: P2| {
+        // recorte de Liang–Barsky
+        let (mut t0, mut t1) = (0.0f64, 1.0f64);
+        for (p, q) in [(a.x - b.x, a.x - r.min.x), (b.x - a.x, r.max.x - a.x), (a.y - b.y, a.y - r.min.y), (b.y - a.y, r.max.y - a.y)] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    return false;
+                }
+            } else if p < 0.0 {
+                t0 = t0.max(q / p);
+            } else {
+                t1 = t1.min(q / p);
+            }
+        }
+        t0 <= t1
+    };
+    match &pr.kind {
+        PrimKind::Poly { pts, closed } => pts.windows(2).any(|w| seg(w[0], w[1])) || (*closed && pts.len() > 2 && seg(pts[pts.len() - 1], pts[0])),
+        PrimKind::Circle { c, r: rad } => {
+            let n = c.dist(P2::new(c.x.clamp(r.min.x, r.max.x), c.y.clamp(r.min.y, r.max.y)));
+            let f = [r.min, r.max, P2::new(r.min.x, r.max.y), P2::new(r.max.x, r.min.y)].iter().map(|p| p.dist(*c)).fold(0.0, f64::max);
+            n <= *rad && f >= *rad
+        }
+        PrimKind::Marker { p } => r.contains(*p),
+        PrimKind::Text { .. } => pr.bbox().intersects(r),
+        PrimKind::Image { quad, .. } => (0..4).any(|i| seg(quad[i], quad[(i + 1) % 4])) || cota_core::geom::point_in_polygon(r.center(), quad),
+        PrimKind::Tri { pts } => (0..3).any(|i| seg(pts[i], pts[(i + 1) % 3])) || cota_core::geom::point_in_polygon(r.center(), pts),
     }
 }
 
@@ -474,7 +495,8 @@ fn overlays(app: &mut App, ui: &mut egui::Ui, painter: &egui::Painter, rect: egu
         (crate::icons::Icon::ZoomExtents, "Zoom extensión", 0),
         (crate::icons::Icon::ZoomWindow, "Zoom ventana", 1),
         (crate::icons::Icon::Pan, "Encuadre: arrastre con el botón central o derecho", 2),
-        (crate::icons::Icon::View3d, "Visor 3D (órbita)", 3),
+        (crate::icons::Icon::View3d, "Vista 3D", 3),
+        (crate::icons::Icon::Satellite, "Foto satelital de fondo", 4),
     ];
     let top = egui::pos2(rect.right() - 40.0, rect.top() + 130.0);
     let bar = egui::Rect::from_min_size(top, egui::vec2(30.0, 8.0 + items.len() as f32 * 28.0));
@@ -490,7 +512,8 @@ fn overlays(app: &mut App, ui: &mut egui::Ui, painter: &egui::Painter, rect: egu
             match act {
                 0 => app.zoom_extents(),
                 1 => app.set_tool(Tool::ZoomWindow(None)),
-                3 => app.view3d.open = true,
+                3 => app.show_3d(),
+                4 => app.map_command(&[]),
                 _ => {}
             }
         }
@@ -502,9 +525,15 @@ fn last_point(t: &Tool) -> Option<P2> {
         Tool::Line(p) | Tool::Polyline(p) | Tool::Alignment(p) | Tool::Distance(p) | Tool::Area(p) | Tool::Dim(p) | Tool::Circle(p) | Tool::Arc(p) => p.last().copied(),
         Tool::Breakline { pts, .. } | Tool::Boundary { pts, .. } => pts.last().copied(),
         Tool::Move { base } | Tool::Copy { base } | Tool::Rotate { base } | Tool::Scale { base } => *base,
-        Tool::Mirror(p) => p.last().copied(),
+        Tool::Mirror(p) | Tool::Ellipse(p) | Tool::Spline(p) | Tool::Leader(p) => p.last().copied(),
+        Tool::Stretch(p) if p.len() == 3 => p.last().copied(),
+        Tool::AlignObjs(p) if p.len() % 2 == 1 => p.last().copied(),
+        Tool::SplitParcel { pts, .. } if pts.len() == 2 => p_last(pts),
         _ => None,
     }
+}
+fn p_last(p: &[P2]) -> Option<P2> {
+    p.last().copied()
 }
 
 fn draw_tool_preview(app: &App, painter: &egui::Painter, xf: &Xf, c: P2) {
@@ -540,8 +569,9 @@ fn draw_tool_preview(app: &App, painter: &egui::Painter, xf: &Xf, c: P2) {
             painter.line_segment([xf.to_screen(*b), xf.to_screen(c)], Stroke::new(1.0, theme::WARN));
             if !matches!(app.tool, Tool::Rotate { .. }) {
                 let d = c.sub(*b);
-                for o in &app.selection {
-                    for pr in app.prims.iter().filter(|p| p.owner == Some(*o)) {
+                let sel: std::collections::HashSet<ObjRef> = app.selection.iter().copied().collect();
+                {
+                    for pr in app.prims.iter().filter(|p| p.owner.map(|o| sel.contains(&o)).unwrap_or(false)).take(5000) {
                         if let PrimKind::Poly { pts, .. } = &pr.kind {
                             let v: Vec<Pos2> = pts.iter().map(|q| xf.to_screen(q.add(d))).collect();
                             painter.add(Shape::line(v, Stroke::new(1.0, theme::SELECT.linear_multiply(0.6))));
@@ -561,6 +591,48 @@ fn draw_tool_preview(app: &App, painter: &egui::Painter, xf: &Xf, c: P2) {
             if let Some(n) = app.doc.pressure_networks.iter().find(|n| n.id == *net) {
                 if let Some(s) = n.node(*l) {
                     painter.line_segment([xf.to_screen(s.p), xf.to_screen(c)], st);
+                }
+            }
+        }
+        Tool::Spline(p) if !p.is_empty() => {
+            let v: Vec<P3> = p.iter().chain(std::iter::once(&c)).map(|q| q.with_z(0.0)).collect();
+            painter.add(Shape::line(cota_core::edit::spline_through(&v, false, 10).iter().map(|q| xf.to_screen(q.xy())).collect(), st));
+        }
+        Tool::Leader(p) => chain(p, false),
+        Tool::Ellipse(p) if p.len() == 1 => chain(p, false),
+        Tool::Ellipse(p) if p.len() == 2 => {
+            let o = c.sub(p[0]).cross(p[1].sub(p[0]).norm()).abs();
+            if let Geometry::Polyline { pts, .. } = cota_core::edit::ellipse(p[0], p[1], o) {
+                painter.add(Shape::closed_line(pts.iter().map(|q| xf.to_screen(*q)).collect(), st));
+            }
+        }
+        Tool::Rect(p) | Tool::Cloud(p) | Tool::Stretch(p) if p.len() == 1 => {
+            let a = p[0];
+            painter.add(Shape::closed_line(vec![xf.to_screen(a), xf.to_screen(P2::new(c.x, a.y)), xf.to_screen(c), xf.to_screen(P2::new(a.x, c.y))], st));
+        }
+        Tool::Stretch(p) if p.len() == 3 => {
+            let (win, d) = (BBox::from_points([p[0], p[1]]), c.sub(p[2]));
+            for e in app.doc.entities.iter().filter(|e| e.bbox().intersects(&win)).take(400) {
+                let mut e = e.clone();
+                if cota_core::edit::stretch(&mut e.geom, &win, d) {
+                    cota_core::cad::entity_prims(&e, 7).iter().for_each(|pr| draw_prim(painter, xf, pr, true, false));
+                }
+            }
+        }
+        Tool::AlignObjs(p) if p.len() % 2 == 1 => chain(&p[p.len() - 1..], false),
+        Tool::SplitParcel { pts, .. } if pts.len() == 2 => chain(&pts[1..], false),
+        Tool::PlaceBlock { name, scale, rot } => {
+            if let Some(d) = app.doc.block(name).filter(|d| d.total() < 20_000) {
+                let i = cota_core::cad::Insert { name: name.clone(), p: c, sx: scale[0], sy: scale[1], sz: scale[2], rot: *rot, attribs: vec![], def: Some(d.clone()) };
+                let e = cota_core::cad::Entity::new(0, "0", None, Geometry::Insert(Box::new(i)));
+                cota_core::cad::entity_prims(&e, 7).iter().for_each(|pr| draw_prim(painter, xf, pr, true, false));
+            }
+        }
+        Tool::Tag { at: Some(a), .. } => chain(&[*a], false),
+        Tool::PlaceTable((t, rows)) => {
+            for g in cota_core::parcels::table(t, rows, c, app.doc.settings.th()) {
+                if let Geometry::Line { a, b } = g {
+                    painter.line_segment([xf.to_screen(a.xy()), xf.to_screen(b.xy())], st);
                 }
             }
         }
@@ -584,6 +656,14 @@ impl App {
         let mut tool = std::mem::replace(&mut self.tool, Tool::Select);
         if matches!(tool, Tool::Rect(_) | Tool::Polygon { .. } | Tool::Offset { .. } | Tool::Trim | Tool::Extend | Tool::Fillet { .. } | Tool::Break | Tool::ArrayPolar { .. } | Tool::IdPoint | Tool::Pan(_) | Tool::WaterDrop) {
             let keep = self.edit_tool_point(&mut tool, p);
+            self.tool = if keep { tool } else { Tool::Select };
+            if !keep {
+                self.info("Comando:");
+            }
+            return;
+        }
+        if matches!(tool, Tool::Hatch | Tool::Ellipse(_) | Tool::Spline(_) | Tool::Leader(_) | Tool::Cloud(_) | Tool::Chamfer { .. } | Tool::Stretch(_) | Tool::AlignObjs(_) | Tool::Catchment | Tool::PlaceTable(_) | Tool::SplitParcel { .. } | Tool::PlaceBlock { .. } | Tool::JunctionCenter | Tool::MapPoint | Tool::Tag { .. }) {
+            let keep = self.design_tool_point(&mut tool, p);
             self.tool = if keep { tool } else { Tool::Select };
             if !keep {
                 self.info("Comando:");
@@ -617,9 +697,9 @@ impl App {
             Tool::Arc(pts) => {
                 pts.push(p);
                 if pts.len() == 3 {
-                    if let Some((c, r, a0, a1)) = arc_3p(pts[0], pts[1], pts[2]) {
+                    if let Some(g) = cota_core::edit::arc_3p(pts[0], pts[1], pts[2]) {
                         self.checkpoint();
-                        self.doc.add_entity(Geometry::Arc { c, r, a0, a1 });
+                        self.doc.add_entity(g);
                         self.changed();
                     } else {
                         self.warn("Los tres puntos son colineales");
@@ -848,106 +928,166 @@ impl App {
                     per += pts[pts.len() - 1].dist(pts[0]);
                     self.log.push((theme::ACCENT, format!("Área {:.3} m² ({:.4} ha), perímetro {:.3} m", a, a / 10000.0, per)));
                 }
+                t @ (Tool::Spline(_) | Tool::Leader(_)) => self.finish_design_tool(t),
                 _ => {}
             }
         }
         self.info("Comando:");
     }
 
-    pub fn move_selection(&mut self, d: P2, copy: bool) {
-        if self.selection.is_empty() {
+    /// Designa lo que toca la ventana (`crossing`) o lo que queda completamente dentro.
+    pub fn select_window(&mut self, wb: &BBox, crossing: bool, add: bool) {
+        use std::collections::{HashMap, HashSet};
+        self.refresh_cache();
+        let mut hit: Vec<ObjRef> = Vec::new();
+        if crossing {
+            let mut seen: HashSet<ObjRef> = HashSet::new();
+            for i in self.scene.query(wb) {
+                let pr = &self.prims[i as usize];
+                let Some(o) = pr.owner else { continue };
+                // la caja se toca, pero ¿el objeto? una diagonal larga tiene una caja enorme
+                if !seen.contains(&o) && touches(pr, wb) {
+                    seen.insert(o);
+                    hit.push(o);
+                }
+            }
+        } else {
+            // dentro = todas sus primitivas dentro: se cuentan las de adentro y luego las totales
+            let mut inside: HashMap<ObjRef, i64> = HashMap::new();
+            for i in self.scene.query(wb) {
+                let b = &self.scene.boxes[i as usize];
+                if let (Some(o), true) = (self.prims[i as usize].owner, wb.contains(b.min) && wb.contains(b.max)) {
+                    *inside.entry(o).or_insert_with(|| {
+                        hit.push(o);
+                        0
+                    }) += 1;
+                }
+            }
+            if !inside.is_empty() {
+                for o in self.prims.iter().filter_map(|p| p.owner) {
+                    if let Some(n) = inside.get_mut(&o) {
+                        *n -= 1;
+                    }
+                }
+                hit.retain(|o| inside[o] == 0);
+            }
+        }
+        if !add {
+            self.selection.clear();
+        }
+        let have: HashSet<ObjRef> = self.selection.iter().copied().collect();
+        let n = hit.len();
+        self.selection.extend(hit.into_iter().filter(|o| !have.contains(o)));
+        self.info(format!("{} objetos seleccionados", n));
+    }
+
+    /// Aplica una transformación (giro `rot`, escala `k`) a todo lo designado y recalcula lo que depende de ello.
+    pub fn transform_selection(&mut self, f: &dyn Fn(P2) -> P2, rot: f64, k: f64, copy: bool) -> usize {
+        let sel = if copy { self.selection.clone() } else { self.editable() };
+        if sel.is_empty() {
             self.warn("No hay objetos seleccionados");
-            return;
+            return 0;
         }
         self.checkpoint();
-        let sel = self.selection.clone();
-        let mut new_sel = vec![];
-        for o in sel {
-            match o {
-                ObjRef::Entity(id) => {
-                    if let Some(e) = self.doc.entities.iter().find(|e| e.id == id).cloned() {
-                        let mut e2 = e.clone();
-                        e2.transform(&|p| p.add(d), 0.0, 1.0);
-                        if copy {
-                            e2.id = self.doc.new_id();
-                            new_sel.push(ObjRef::Entity(e2.id));
-                            self.doc.entities.push(e2);
-                        } else if let Some(x) = self.doc.entities.iter_mut().find(|e| e.id == id) {
-                            *x = e2;
-                        }
-                    }
-                }
-                ObjRef::Point(n) if !copy => {
-                    if let Some(p) = self.doc.points.iter_mut().find(|p| p.number == n) {
-                        p.easting += d.x;
-                        p.northing += d.y;
-                    }
-                }
-                ObjRef::Alignment(id) if !copy => {
+        let ents: std::collections::HashSet<u64> = sel.iter().filter_map(|o| if let ObjRef::Entity(i) = o { Some(*i) } else { None }).collect();
+        let pts: std::collections::HashSet<u32> = sel.iter().filter_map(|o| if let ObjRef::Point(i) = o { Some(*i) } else { None }).collect();
+        let mut n = 0;
+        if copy {
+            let mut new: Vec<cota_core::cad::Entity> = self.doc.entities.iter().filter(|e| ents.contains(&e.id)).cloned().collect();
+            for e in &mut new {
+                e.transform(f, rot, k);
+                e.id = self.doc.new_id();
+            }
+            n = new.len();
+            self.selection = new.iter().map(|e| ObjRef::Entity(e.id)).collect();
+            self.doc.entities.extend(new);
+            if n < sel.len() {
+                self.info(format!("{} objetos de Civil no se copian: solo se copian entidades CAD", sel.len() - n));
+            }
+            self.changed();
+            return n;
+        }
+        if !ents.is_empty() {
+            for e in self.doc.entities.iter_mut().filter(|e| ents.contains(&e.id)) {
+                e.transform(f, rot, k);
+                n += 1;
+            }
+        }
+        if !pts.is_empty() {
+            for p in self.doc.points.iter_mut().filter(|p| pts.contains(&p.number)) {
+                let q = f(p.xy());
+                (p.easting, p.northing) = (q.x, q.y);
+                n += 1;
+            }
+        }
+        let (mut als, mut nets, mut pres) = (vec![], vec![], vec![]);
+        for o in &sel {
+            match *o {
+                ObjRef::Alignment(id) => {
                     if let Some(a) = self.doc.alignments.iter_mut().find(|a| a.id == id) {
                         for pi in &mut a.pis {
-                            pi.p = pi.p.add(d);
+                            pi.p = f(pi.p);
+                            (pi.radius, pi.spiral_in, pi.spiral_out) = (pi.radius * k, pi.spiral_in * k, pi.spiral_out * k);
                         }
+                        als.push(id);
+                        n += 1;
                     }
                 }
                 ObjRef::ProfileView(id) => {
                     if let Some(v) = self.doc.profile_views.iter_mut().find(|v| v.id == id) {
-                        v.origin = v.origin.add(d);
+                        v.origin = f(v.origin);
+                        n += 1;
                     }
                 }
                 ObjRef::SectionView(id) => {
                     if let Some(v) = self.doc.section_views.iter_mut().find(|v| v.id == id) {
-                        v.origin = v.origin.add(d);
+                        v.origin = f(v.origin);
+                        n += 1;
                     }
                 }
-                ObjRef::Structure(n, s) if !copy => {
-                    if let Some(net) = self.doc.pipe_networks.iter_mut().find(|x| x.id == n) {
-                        if let Some(st) = net.structures.iter_mut().find(|x| x.id == s) {
-                            st.p = st.p.add(d);
-                        }
+                ObjRef::Structure(nid, s) => {
+                    if let Some(st) = self.doc.pipe_networks.iter_mut().find(|x| x.id == nid).and_then(|x| x.structures.iter_mut().find(|x| x.id == s)) {
+                        st.p = f(st.p);
+                        nets.push(nid);
+                        n += 1;
                     }
-                    self.doc.refresh_network(n);
                 }
-                ObjRef::PNode(n, s) if !copy => {
-                    if let Some(net) = self.doc.pressure_networks.iter_mut().find(|x| x.id == n) {
-                        if let Some(st) = net.nodes.iter_mut().find(|x| x.id == s) {
-                            st.p = st.p.add(d);
-                        }
+                ObjRef::PNode(nid, s) => {
+                    if let Some(st) = self.doc.pressure_networks.iter_mut().find(|x| x.id == nid).and_then(|x| x.nodes.iter_mut().find(|x| x.id == s)) {
+                        st.p = f(st.p);
+                        pres.push(nid);
+                        n += 1;
                     }
-                    self.doc.refresh_pressure(n);
                 }
                 _ => {}
             }
         }
-        if copy {
-            self.selection = new_sel;
+        // lo que depende de lo movido se recalcula: superficie ← puntos, perfil y corredor ← eje, tubos ← pozos
+        let mut msgs = if pts.is_empty() { vec![] } else { self.doc.refresh_points() };
+        for a in als {
+            msgs.extend(self.doc.refresh_alignment(a));
         }
+        nets.dedup();
+        nets.into_iter().for_each(|n| self.doc.refresh_network(n));
+        pres.dedup();
+        pres.into_iter().for_each(|n| self.doc.refresh_pressure(n));
+        msgs.into_iter().take(8).for_each(|m| self.warn(m));
         self.changed();
-        self.info(if copy { "Copiado" } else { "Movido" });
+        n
+    }
+
+    pub fn move_selection(&mut self, d: P2, copy: bool) {
+        let n = self.transform_selection(&|p| p.add(d), 0.0, 1.0, copy);
+        if n > 0 {
+            self.info(format!("{} objeto(s) {}", n, if copy { "copiados" } else { "movidos" }));
+        }
     }
 
     pub fn rotate_selection(&mut self, base: P2, ang: f64) {
-        self.checkpoint();
-        let rot = |p: P2| p.sub(base).rotate(ang).add(base);
-        for o in self.selection.clone() {
-            match o {
-                ObjRef::Entity(id) => {
-                    if let Some(e) = self.doc.entities.iter_mut().find(|e| e.id == id) {
-                        e.transform(&rot, ang, 1.0);
-                    }
-                }
-                ObjRef::Alignment(id) => {
-                    if let Some(a) = self.doc.alignments.iter_mut().find(|a| a.id == id) {
-                        for pi in &mut a.pis {
-                            pi.p = rot(pi.p);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        let n = self.transform_selection(&|p| p.sub(base).rotate(ang).add(base), ang, 1.0, false);
+        if n > 0 {
+            self.info(format!("{} objeto(s) girados {:.3}°", n, ang.to_degrees()));
         }
-        self.changed();
-        self.info(format!("Rotado {:.3}°", ang.to_degrees()));
     }
 
     pub fn scale_selection(&mut self, base: P2, f: f64) {
@@ -955,19 +1095,65 @@ impl App {
             self.warn("Factor de escala inválido");
             return;
         }
-        self.checkpoint();
-        let sc = |p: P2| p.sub(base).scale(f).add(base);
-        let mut n = 0;
-        for o in self.selection.clone() {
-            if let ObjRef::Entity(id) = o {
+        let n = self.transform_selection(&|p| p.sub(base).scale(f).add(base), 0.0, f, false);
+        if n > 0 {
+            self.info(format!("{} objeto(s) escalados ×{:.4}", n, f));
+        }
+    }
+
+    /// Suelta el pinzamiento que se estaba arrastrando en `p`.
+    pub fn drop_grip(&mut self, p: P2) {
+        let Some((o, i)) = self.grip.take() else { return };
+        let keep = std::mem::replace(&mut self.selection, vec![o]);
+        let ok = !self.editable().is_empty();
+        self.selection = keep;
+        if !ok {
+            return;
+        }
+        match o {
+            ObjRef::Entity(id) => {
+                self.checkpoint();
                 if let Some(e) = self.doc.entities.iter_mut().find(|e| e.id == id) {
-                    e.transform(&sc, 0.0, f);
-                    n += 1;
+                    cota_core::edit::move_grip(&mut e.geom, i, p);
+                }
+                self.changed();
+            }
+            ObjRef::Tag(id) => {
+                self.checkpoint();
+                if let Some(t) = self.doc.tags.iter_mut().find(|t| t.id == id) {
+                    // el texto se separa con su línea; el punto anotado lleva la etiqueta completa
+                    if i == 0 {
+                        t.text = p;
+                    } else {
+                        t.text = t.text.add(p.sub(t.at));
+                        t.at = p;
+                    }
+                }
+                self.changed();
+            }
+            ObjRef::Alignment(id) => {
+                self.checkpoint();
+                if let Some(pi) = self.doc.alignments.iter_mut().find(|a| a.id == id).and_then(|a| a.pis.get_mut(i)) {
+                    pi.p = p;
+                }
+                for m in self.doc.refresh_alignment(id).into_iter().take(5) {
+                    self.warn(m);
+                }
+                for m in self.doc.alignment(id).map(|a| a.check()).unwrap_or_default() {
+                    self.warn(m);
+                }
+                self.changed();
+            }
+            _ => {
+                // objetos de un solo punto: se mueven completos
+                let from = grips_of(self).into_iter().find(|g| g.0 == o).map(|g| g.2);
+                if let Some(q) = from {
+                    let keep = std::mem::replace(&mut self.selection, vec![o]);
+                    self.move_selection(p.sub(q), false);
+                    self.selection = keep;
                 }
             }
         }
-        self.changed();
-        self.info(format!("{} entidades escaladas ×{:.4}", n, f));
     }
 
     /// Simetría: crea copias reflejadas de las entidades seleccionadas respecto al eje a–b.
@@ -1036,23 +1222,3 @@ impl App {
     }
 }
 
-/// Arco por tres puntos: centro, radio y ángulos (antihorario de a0 a a1 pasando por el punto medio).
-pub fn arc_3p(a: P2, b: P2, c: P2) -> Option<(P2, f64, f64, f64)> {
-    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
-    if d.abs() < 1e-12 {
-        return None;
-    }
-    let ux = ((a.x * a.x + a.y * a.y) * (b.y - c.y) + (b.x * b.x + b.y * b.y) * (c.y - a.y) + (c.x * c.x + c.y * c.y) * (a.y - b.y)) / d;
-    let uy = ((a.x * a.x + a.y * a.y) * (c.x - b.x) + (b.x * b.x + b.y * b.y) * (a.x - c.x) + (c.x * c.x + c.y * c.y) * (b.x - a.x)) / d;
-    let cen = P2::new(ux, uy);
-    let r = cen.dist(a);
-    let ang = |p: P2| (p.y - cen.y).atan2(p.x - cen.x);
-    let (aa, ab, ac) = (ang(a), ang(b), ang(c));
-    let ccw = |from: f64, to: f64| cota_core::geom::norm_angle(to - from);
-    // si b está en el barrido antihorario de a a c, el arco va a→c; si no, c→a
-    if ccw(aa, ab) <= ccw(aa, ac) {
-        Some((cen, r, aa, ac))
-    } else {
-        Some((cen, r, ac, aa))
-    }
-}

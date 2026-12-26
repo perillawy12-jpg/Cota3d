@@ -46,9 +46,32 @@ pub enum Tool {
     IdPoint,
     Pan(Option<P2>),
     WaterDrop,
+    Hatch,
+    Ellipse(Vec<P2>),
+    Spline(Vec<P2>),
+    Leader(Vec<P2>),
+    Cloud(Vec<P2>),
+    Chamfer { d1: f64, d2: f64, first: Option<(u64, P2)> },
+    /// Dos esquinas de la ventana, punto base y destino.
+    Stretch(Vec<P2>),
+    /// Origen 1, destino 1, origen 2, destino 2.
+    AlignObjs(Vec<P2>),
+    Catchment,
+    PlaceTable((String, Vec<Vec<String>>)),
+    SplitParcel { id: u64, area: f64, pts: Vec<P2> },
+    PlaceBlock { name: String, scale: [f64; 3], rot: f64 },
+    JunctionCenter,
+    /// Punto conocido para ubicar el dibujo en el mapa.
+    MapPoint,
+    /// 0 cota, 1 abscisa, 2 lindero, 3 área.
+    Tag { kind: u8, at: Option<P2> },
 }
 
 impl Tool {
+    /// Herramientas que designan un objeto con el clic: ahí la referencia a objetos estorba.
+    pub fn picks_object(&self) -> bool {
+        matches!(self, Tool::Tag { kind: 2 | 3, .. } | Tool::Trim | Tool::Extend | Tool::Fillet { .. } | Tool::Offset { .. } | Tool::Chamfer { .. } | Tool::Hatch)
+    }
     pub fn name(&self) -> &'static str {
         match self {
             Tool::Select => "Seleccionar",
@@ -88,6 +111,21 @@ impl Tool {
             Tool::IdPoint => "ID de punto",
             Tool::Pan(_) => "Encuadre",
             Tool::WaterDrop => "Gota de agua",
+            Tool::Hatch => "Sombreado",
+            Tool::Ellipse(_) => "Elipse",
+            Tool::Spline(_) => "Curva suave",
+            Tool::Leader(_) => "Directriz",
+            Tool::Cloud(_) => "Nube de revisión",
+            Tool::Chamfer { .. } => "Chaflán",
+            Tool::Stretch(_) => "Estirar",
+            Tool::AlignObjs(_) => "Alinear",
+            Tool::Catchment => "Cuenca",
+            Tool::PlaceTable(_) => "Insertar tabla",
+            Tool::SplitParcel { .. } => "Dividir lote",
+            Tool::PlaceBlock { .. } => "Insertar bloque",
+            Tool::JunctionCenter => "Centro de la glorieta",
+            Tool::MapPoint => "Punto conocido",
+            Tool::Tag { .. } => "Etiqueta",
         }
     }
     pub fn prompt(&self) -> String {
@@ -135,12 +173,30 @@ impl Tool {
             Tool::IdPoint => "Precise el punto:".into(),
             Tool::Pan(None) => "ENCUADRE: punto base (también puede arrastrar con el botón central):".into(),
             Tool::Pan(_) => "Segundo punto:".into(),
+            Tool::Hatch => "SOMBREADO: clic dentro de un contorno cerrado (Enter termina):".into(),
+            Tool::Ellipse(p) => ["Centro de la elipse:", "Extremo del primer semieje:", "Distancia del otro semieje:"][p.len().min(2)].into(),
+            Tool::Spline(p) if p.is_empty() => "Primer punto de la curva:".into(),
+            Tool::Spline(_) => "Siguiente punto (Enter termina):".into(),
+            Tool::Leader(p) if p.is_empty() => "Punta de la flecha:".into(),
+            Tool::Leader(_) => "Siguiente punto (Enter termina y escribe el texto):".into(),
+            Tool::Cloud(p) => ["Primera esquina de la nube:", "Esquina opuesta:"][p.len().min(1)].into(),
+            Tool::Chamfer { first: None, d1, d2 } => format!("CHAFLÁN {:.3} × {:.3}: designe la primera línea:", d1, d2),
+            Tool::Chamfer { .. } => "Designe la segunda línea:".into(),
+            Tool::Stretch(p) => ["ESTIRAR: primera esquina de la ventana que encierra los vértices:", "Esquina opuesta:", "Punto base:", "Segundo punto:"][p.len().min(3)].into(),
+            Tool::AlignObjs(p) => ["ALINEAR: primer punto de origen:", "Primer punto de destino:", "Segundo punto de origen:", "Segundo punto de destino:"][p.len().min(3)].into(),
+            Tool::Catchment => "CUENCA: clic en el punto de salida del agua (Enter termina):".into(),
+            Tool::PlaceTable(_) => "Clic para ubicar la esquina superior izquierda de la tabla:".into(),
+            Tool::SplitParcel { pts, .. } => ["DIVIDIR: clic del lado donde quedará el lote con esa área:", "Primer punto de la dirección de la línea divisoria:", "Segundo punto de la dirección:"][pts.len().min(2)].into(),
+            Tool::PlaceBlock { name, .. } => format!("INSERTAR «{name}»: clic en el punto de inserción (Enter termina):").into(),
+            Tool::JunctionCenter => "GLORIETA: clic en el centro:".into(),
+            Tool::MapPoint => "MAPA: clic en el punto cuya latitud y longitud conoce:".into(),
+            Tool::Tag { kind, .. } => ["ETIQUETA: clic en el punto de la superficie (Enter termina):", "ETIQUETA: clic en el punto frente al eje (Enter termina):", "ETIQUETA: clic en el lindero o línea (Enter termina):", "ETIQUETA: clic dentro del lote o contorno (Enter termina):"][(*kind).min(3) as usize].into(),
             Tool::WaterDrop => "GOTA DE AGUA: clic sobre la superficie (Enter termina):".into(),
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ribbon {
     Inicio,
     Insertar,
@@ -157,6 +213,20 @@ pub enum Ribbon {
     Ayuda,
 }
 
+/// Patrón con el que dibuja SOMBREADO.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HatchStyle {
+    pub solid: bool,
+    pub angle: f64,
+    pub spacing: f64,
+    pub cross: bool,
+}
+impl Default for HatchStyle {
+    fn default() -> Self {
+        HatchStyle { solid: false, angle: 45.0, spacing: 2.0, cross: false }
+    }
+}
+
 pub struct ViewState {
     pub center: P2,
     /// píxeles por metro
@@ -167,8 +237,9 @@ pub struct App {
     pub doc: Project,
     pub path: Option<PathBuf>,
     pub dirty: bool,
-    pub undo: Vec<String>,
-    pub redo: Vec<String>,
+    /// Versiones anteriores del proyecto. Comparten en memoria todo lo que no cambió.
+    pub undo: Vec<Project>,
+    pub redo: Vec<Project>,
     pub rev: u64,
     pub cache_rev: u64,
     pub prims: Vec<Prim>,
@@ -213,11 +284,37 @@ pub struct App {
     pub job_started: Option<std::time::Instant>,
     pub job_cancel: Option<crate::dwg::Cancel>,
     /// Vista previa de un DWG cargada: (documento anterior en JSON, revisión tras cargarla).
-    pub dwg_preview: Option<(String, u64)>,
+    pub dwg_preview: Option<(Project, u64)>,
+    /// El DWG en curso se agrega al dibujo abierto (en vez de reemplazarlo).
+    pub dwg_merge: bool,
+    pub autosave: Option<crate::files::Autosave>,
+    pub orphans: Vec<crate::files::Orphan>,
+    pub recent: Vec<PathBuf>,
+    pub ask: Option<crate::files::Pending>,
+    pub closing: bool,
+    pub show_start: bool,
+    /// Pinzamiento que se está arrastrando.
+    pub grip: Option<(ObjRef, usize)>,
+    pub scene: crate::scene::Scene,
+    pub snaps: crate::snap::SnapSet,
+    pub snap_kind: Option<crate::snap::Kind>,
+    pub press: Option<egui::Pos2>,
+    pub hatch: HatchStyle,
+    /// Último encuadre: (caja, tamaño del lienzo, centro, escala).
+    pub fitted: Option<(BBox, egui::Rect, P2, f64)>,
+    pub paper_cache: Vec<(u64, f64, std::sync::Arc<Vec<Prim>>)>,
+    pub ribbon_w: std::collections::HashMap<(Ribbon, usize), f32>,
     /// Conversión definitiva que llegó cuando ya se había editado la vista previa.
     pub dwg_pending: Option<(std::path::PathBuf, String, Vec<u8>)>,
     pub dwg_version: String,
     pub hist_idx: Option<usize>,
+    pub links: crate::refs::Links,
+    pub tiles: crate::basemap::Tiles,
+    pub refs: crate::refs::RefsDlg,
+    pub labels: crate::refs::LabelDlg,
+    pub block_edit: Option<crate::refs::BlockEdit>,
+    /// Para pedir que se repinte desde los hilos que leen archivos.
+    pub ctx: Option<egui::Context>,
 }
 
 impl App {
@@ -258,6 +355,12 @@ impl App {
             view3d: Default::default(),
             toolspace_tab: 0,
             active_layout: None,
+            links: Default::default(),
+            tiles: Default::default(),
+            refs: Default::default(),
+            labels: Default::default(),
+            block_edit: None,
+            ctx: None,
             paper_center: egui::pos2(0.0, 0.0),
             paper_scale: 1.0,
             paper_fit: true,
@@ -271,6 +374,22 @@ impl App {
             job_started: None,
             job_cancel: None,
             dwg_preview: None,
+            dwg_merge: false,
+            autosave: None,
+            orphans: vec![],
+            recent: vec![],
+            ask: None,
+            closing: false,
+            show_start: true,
+            grip: None,
+            scene: Default::default(),
+            snaps: Default::default(),
+            snap_kind: None,
+            press: None,
+            hatch: Default::default(),
+            fitted: None,
+            paper_cache: vec![],
+            ribbon_w: Default::default(),
             dwg_pending: None,
             dwg_version: "2018".into(),
             hist_idx: None,
@@ -293,11 +412,21 @@ impl App {
     // ---------- deshacer ----------
     /// Llamar ANTES de modificar el documento.
     pub fn checkpoint(&mut self) {
-        self.undo.push(self.doc.to_json());
-        if self.undo.len() > 40 {
-            self.undo.remove(0);
-        }
+        self.undo.push(self.doc.clone());
         self.redo.clear();
+        // tope de memoria: cada versión pesa solo las listas que no comparte con la siguiente
+        const MAX: usize = 700 << 20;
+        let mut sum = 0;
+        let mut keep = 0;
+        for i in (0..self.undo.len()).rev() {
+            sum += undo_weight(&self.undo[i], self.undo.get(i + 1).unwrap_or(&self.doc));
+            if keep >= 200 || (sum > MAX && keep >= 3) {
+                break;
+            }
+            keep += 1;
+        }
+        let drop = self.undo.len() - keep;
+        self.undo.drain(..drop);
     }
     /// Llamar DESPUÉS de modificar el documento.
     pub fn changed(&mut self) {
@@ -305,125 +434,38 @@ impl App {
         self.dirty = true;
     }
     pub fn do_undo(&mut self) {
-        if let Some(s) = self.undo.pop() {
-            self.redo.push(self.doc.to_json());
-            if let Ok(p) = Project::from_json(&s) {
-                self.doc = p;
-            }
-            self.selection.clear();
-            self.changed();
-            self.info("Deshacer");
-        } else {
-            self.warn("No hay nada que deshacer");
-        }
+        let Some(p) = self.undo.pop() else { return self.warn("No hay nada que deshacer") };
+        self.redo.push(std::mem::replace(&mut self.doc, p));
+        self.after_time_travel();
+        self.info("Deshacer");
     }
     pub fn do_redo(&mut self) {
-        if let Some(s) = self.redo.pop() {
-            self.undo.push(self.doc.to_json());
-            if let Ok(p) = Project::from_json(&s) {
-                self.doc = p;
-            }
-            self.changed();
-            self.info("Rehacer");
-        } else {
-            self.warn("No hay nada que rehacer");
+        let Some(p) = self.redo.pop() else { return self.warn("No hay nada que rehacer") };
+        self.undo.push(std::mem::replace(&mut self.doc, p));
+        self.after_time_travel();
+        self.info("Rehacer");
+    }
+    /// Tras deshacer o rehacer puede haber desaparecido lo que estaba designado o en curso.
+    fn after_time_travel(&mut self) {
+        if self.block_edit.take().is_some() {
+            self.info("Se cerró la edición del bloque");
         }
+        self.selection.clear();
+        self.grip = None;
+        self.hovered = None;
+        if !matches!(self.tool, Tool::Line(_) | Tool::Polyline(_)) {
+            self.tool = Tool::Select;
+        }
+        if self.active_layout.map(|id| !self.doc.layouts.iter().any(|l| l.id == id)).unwrap_or(false) {
+            self.active_layout = None;
+        }
+        self.changed();
     }
 
-    // ---------- archivos ----------
-    pub fn new_project(&mut self) {
-        self.doc = Project::new("Proyecto sin título");
-        self.path = None;
-        self.dirty = false;
-        self.undo.clear();
-        self.redo.clear();
-        self.selection.clear();
-        self.view = ViewState { center: P2::new(0.0, 0.0), scale: 2.0 };
-        self.changed();
-        self.dirty = false;
-    }
-    pub fn open_path(&mut self, p: PathBuf) {
-        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if ext == "dwg" {
-            self.start_open_dwg(p);
-            return;
-        }
-        match std::fs::read(&p) {
-            Ok(bytes) => {
-                let r = match ext.as_str() {
-                    "dxf" => {
-                        self.checkpoint();
-                        self.doc.import_dxf(&bytes)
-                    }
-                    "xml" | "landxml" => {
-                        self.checkpoint();
-                        self.doc.import_landxml(&String::from_utf8_lossy(&bytes))
-                    }
-                    "csv" | "txt" | "pnezd" => {
-                        self.dialogs.import_points.open_with(p.clone(), String::from_utf8_lossy(&bytes).to_string());
-                        return;
-                    }
-                    _ => match Project::from_json(&String::from_utf8_lossy(&bytes)) {
-                        Ok(doc) => {
-                            self.doc = doc;
-                            self.path = Some(p.clone());
-                            self.undo.clear();
-                            self.redo.clear();
-                            self.selection.clear();
-                            Ok(format!("Abierto {}", p.display()))
-                        }
-                        Err(e) => Err(e),
-                    },
-                };
-                match r {
-                    Ok(m) => self.info(m),
-                    Err(e) => self.error(e),
-                }
-                self.changed();
-                if ext == "cota" || ext.is_empty() || ext == "json" {
-                    self.dirty = false;
-                }
-                self.zoom_extents();
-            }
-            Err(e) => self.error(format!("No se pudo leer {}: {e}", p.display())),
-        }
-    }
-    pub fn save(&mut self, as_new: bool) {
-        let path = if as_new || self.path.is_none() {
-            rfd::FileDialog::new().add_filter("Proyecto Cota 3D", &["cota"]).set_file_name(format!("{}.cota", self.doc.name)).save_file()
-        } else {
-            self.path.clone()
-        };
-        if let Some(mut p) = path {
-            if p.extension().is_none() {
-                p.set_extension("cota");
-            }
-            match std::fs::write(&p, self.doc.to_json()) {
-                Ok(_) => {
-                    self.info(format!("Guardado en {}", p.display()));
-                    self.path = Some(p);
-                    self.dirty = false;
-                }
-                Err(e) => self.error(format!("No se pudo guardar: {e}")),
-            }
-        }
-    }
-    pub fn open_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Todos los compatibles", &["cota", "dwg", "dxf", "xml", "csv", "txt"])
-            .add_filter("Proyecto Cota 3D", &["cota"])
-            .add_filter("Dibujo DWG", &["dwg"])
-            .add_filter("Dibujo DXF", &["dxf"])
-            .add_filter("LandXML", &["xml"])
-            .add_filter("Puntos", &["csv", "txt"])
-            .pick_file()
-        {
-            self.open_path(p);
-        }
-    }
+    // ---------- archivos (ver files.rs) ----------
     pub fn save_bytes(&mut self, name: &str, filter: (&str, &str), bytes: &[u8]) {
         if let Some(p) = rfd::FileDialog::new().add_filter(filter.0, &[filter.1]).set_file_name(name).save_file() {
-            match std::fs::write(&p, bytes) {
+            match crate::files::write_atomic(&p, bytes, false) {
                 Ok(_) => self.info(format!("Exportado {}", p.display())),
                 Err(e) => self.error(format!("No se pudo escribir: {e}")),
             }
@@ -431,7 +473,9 @@ impl App {
     }
 
     // ---------- DWG (en segundo plano) ----------
-    pub fn start_open_dwg(&mut self, path: PathBuf) {
+    /// `merge`: agrega el DWG al dibujo abierto; si no, lo abre como dibujo nuevo.
+    pub fn start_open_dwg(&mut self, path: PathBuf, merge: bool) {
+        self.dwg_merge = merge;
         if self.job_rx.is_some() {
             self.warn("Ya hay una conversión DWG en curso");
             return;
@@ -555,6 +599,7 @@ impl App {
 
     /// Carga la vista previa o la conversión definitiva de un DWG.
     fn load_dwg_dxf(&mut self, path: &std::path::Path, conv: &str, bytes: &[u8], final_: bool) {
+        let first = self.dwg_preview.is_none();
         if final_ {
             if let Some((pre, rev)) = self.dwg_preview.take() {
                 if self.rev != rev {
@@ -564,17 +609,31 @@ impl App {
                     self.warn("Ya están listos los objetos de Civil 3D del DWG. Escriba CARGARCIVIL para reemplazar la vista previa (se pierden los cambios hechos sobre ella).");
                     return;
                 }
-                if let Ok(p) = Project::from_json(&pre) {
-                    self.doc = p;
+                self.doc = pre;
+            }
+        }
+        if first {
+            if !self.dwg_merge {
+                if self.dirty {
+                    // cambió algo mientras se convertía: se conserva en el historial y se avisa
+                    self.warn("El dibujo anterior tenía cambios sin guardar; puede volver a él con DESHACER.");
+                    self.checkpoint();
+                    self.doc = Project::new("Dibujo");
+                } else {
+                    self.replace_doc(Project::new("Dibujo"), None);
+                }
+                if let Some(stem) = path.file_stem() {
+                    self.doc.name = stem.to_string_lossy().to_string();
                 }
             } else {
                 self.checkpoint();
             }
-        } else {
-            self.dwg_preview = Some((self.doc.to_json(), 0));
-            self.checkpoint();
+            if !final_ {
+                self.dwg_preview = Some((self.doc.clone(), 0));
+            }
         }
         let t = std::time::Instant::now();
+        let before = self.dirty;
         match self.doc.import_dxf(bytes) {
             Ok(m) => {
                 let when = self.elapsed_text();
@@ -583,15 +642,19 @@ impl App {
                 } else {
                     self.info(format!("Vista previa de {} en {}: {}. Los objetos de Civil 3D (superficies, ejes, etiquetas, perfiles) siguen convirtiéndose; puede navegar mientras tanto.", path.display(), when, m));
                 }
-                if self.path.is_none() && self.doc.points.is_empty() && self.doc.surfaces.is_empty() {
-                    if let Some(stem) = path.file_stem() {
-                        self.doc.name = stem.to_string_lossy().to_string();
-                    }
+                if final_ {
+                    self.hint_map();
                 }
+                crate::files::add_recent(path);
+                self.recent = crate::files::recents();
             }
             Err(e) => self.error(e),
         }
         self.changed();
+        if !self.dwg_merge {
+            // recién abierto: todavía no hay nada que guardar
+            self.dirty = before;
+        }
         self.zoom_extents();
         if !final_ {
             if let Some(p) = &mut self.dwg_preview {
@@ -608,11 +671,10 @@ impl App {
         };
         if let Some((pre, _)) = self.dwg_preview.take() {
             self.checkpoint();
-            if let Ok(p) = Project::from_json(&pre) {
-                self.doc = p;
-            }
+            self.doc = pre.clone();
+            // con la revisión actual la carga continúa sobre la base, sin volver a preguntar
+            self.dwg_preview = Some((pre, self.rev));
         }
-        self.dwg_preview = None;
         self.load_dwg_dxf(&path, &conv, &bytes, true);
     }
 
@@ -628,8 +690,8 @@ impl App {
     pub fn zoom_extents(&mut self) {
         self.refresh_cache();
         let mut b = BBox::empty();
-        for p in &self.prims {
-            b.merge(&p.bbox());
+        for p in &self.scene.boxes {
+            b.merge(p);
         }
         if b.is_empty() {
             return;
@@ -650,8 +712,8 @@ impl App {
     pub fn zoom_all(&mut self) {
         self.refresh_cache();
         let mut b = BBox::empty();
-        for p in &self.prims {
-            b.merge(&p.bbox());
+        for p in &self.scene.boxes {
+            b.merge(p);
         }
         if !b.is_empty() {
             self.zoom_request = Some(b);
@@ -661,6 +723,7 @@ impl App {
     pub fn refresh_cache(&mut self) {
         if self.cache_rev != self.rev {
             self.prims = self.doc.render();
+            self.scene = crate::scene::Scene::build(&self.prims, &self.doc);
             self.cache_rev = self.rev;
         }
     }
@@ -671,23 +734,68 @@ impl App {
         self.info(format!("{}: {}", self.tool.name(), p));
     }
 
+    /// Lo seleccionado que se puede modificar: descarta lo que está en capas bloqueadas y lo avisa.
+    pub fn editable(&mut self) -> Vec<ObjRef> {
+        let locked: std::collections::HashSet<&str> = self.doc.layers.iter().filter(|l| l.locked).map(|l| l.name.as_str()).collect();
+        if locked.is_empty() {
+            return self.selection.clone();
+        }
+        let bad: std::collections::HashSet<u64> = self.doc.entities.iter().filter(|e| locked.contains(e.layer.as_str())).map(|e| e.id).collect();
+        let is_bad = |o: &ObjRef| match o {
+            ObjRef::Entity(i) => bad.contains(i),
+            ObjRef::Alignment(i) => self.doc.alignment(*i).map(|a| locked.contains(a.layer.as_str())).unwrap_or(false),
+            ObjRef::Surface(i) => self.doc.surface(*i).map(|a| locked.contains(a.layer.as_str())).unwrap_or(false),
+            _ => false,
+        };
+        let (no, yes): (Vec<ObjRef>, Vec<ObjRef>) = self.selection.iter().copied().partition(is_bad);
+        if !no.is_empty() {
+            self.warn(format!("{} objeto(s) están en capas bloqueadas y no se modifican", no.len()));
+        }
+        yes
+    }
+
     pub fn delete_selection(&mut self) {
-        if self.selection.is_empty() {
+        let sel = self.editable();
+        if sel.is_empty() {
             return;
         }
         self.checkpoint();
-        let sel = std::mem::take(&mut self.selection);
-        let mut n = 0;
-        for r in sel {
+        self.selection.clear();
+        let ents: std::collections::HashSet<u64> = sel.iter().filter_map(|o| if let ObjRef::Entity(i) = o { Some(*i) } else { None }).collect();
+        let pts: std::collections::HashSet<u32> = sel.iter().filter_map(|o| if let ObjRef::Point(i) = o { Some(*i) } else { None }).collect();
+        let mut n = ents.len() + pts.len();
+        if !ents.is_empty() {
+            self.doc.entities.retain(|e| !ents.contains(&e.id));
+        }
+        if !pts.is_empty() {
+            self.doc.points.retain(|p| !pts.contains(&p.number));
+            for m in self.doc.refresh_points() {
+                self.warn(m);
+            }
+        }
+        // primero lo que depende de otros (vistas, corredores), para que borrar todo junto funcione
+        let mut rest: Vec<ObjRef> = sel.into_iter().filter(|o| !matches!(o, ObjRef::Entity(_) | ObjRef::Point(_))).collect();
+        rest.sort_by_key(|o| match o {
+            ObjRef::ProfileView(_) | ObjRef::SectionView(_) => 0,
+            ObjRef::Corridor(_) => 1,
+            ObjRef::Pipe(..) | ObjRef::PPipe(..) => 2,
+            ObjRef::Structure(..) | ObjRef::PNode(..) => 3,
+            ObjRef::Alignment(_) => 4,
+            _ => 5,
+        });
+        let nets = !rest.is_empty();
+        for r in rest {
             match self.doc.delete(r) {
                 Ok(_) => n += 1,
                 Err(e) => self.error(e),
             }
         }
         // los cambios de red recalculan bateas
-        let ids: Vec<u64> = self.doc.pipe_networks.iter().map(|n| n.id).collect();
-        for id in ids {
-            self.doc.refresh_network(id);
+        if nets {
+            let ids: Vec<u64> = self.doc.pipe_networks.iter().map(|n| n.id).collect();
+            for id in ids {
+                self.doc.refresh_network(id);
+            }
         }
         self.info(format!("{} objetos borrados", n));
         self.changed();
@@ -793,6 +901,9 @@ impl App {
                 i.key_pressed(egui::Key::F7) && false,
             )
         });
+        if self.ask.is_some() || !self.orphans.is_empty() {
+            return; // hay una pregunta abierta: los atajos no actúan por detrás
+        }
         let typing = ctx.memory(|m| m.focused().is_some()) && !ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline")));
         if undo && !typing {
             self.do_undo();
@@ -804,16 +915,18 @@ impl App {
             self.save(false);
         }
         if open {
-            self.open_dialog();
+            self.request(crate::files::Pending::OpenDialog);
         }
         if new {
-            self.new_project();
+            self.request(crate::files::Pending::New);
         }
         if del && !typing && self.cmd.is_empty() {
             self.delete_selection();
         }
         if esc {
-            if self.tool != Tool::Select {
+            if self.grip.take().is_some() {
+                self.press = None;
+            } else if self.tool != Tool::Select {
                 self.finish_tool(false);
             } else {
                 self.selection.clear();
@@ -1226,7 +1339,7 @@ impl App {
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
-            match (self.active_layout, self.mouse_world) {
+            match (self.active_layout, self.snap_point.or(self.mouse_world)) {
                 (None, Some(m)) => {
                     ui.label(RichText::new(format!("{:.4}, {:.4}", m.x, m.y)).monospace().size(12.0));
                     if let Some(s) = self.doc.surfaces.iter().find(|s| !s.tin.is_empty()) {
@@ -1246,9 +1359,23 @@ impl App {
             if model && self.active_layout.is_some() {
                 self.active_layout = None;
             }
+            let mut map = self.doc.basemap.is_some();
+            Self::status_toggle(ui, &mut map, "MAPA", "Foto satelital debajo del dibujo");
+            if map != self.doc.basemap.is_some() {
+                self.map_command(&[]);
+            }
             Self::status_toggle(ui, &mut self.grid, "REJILLA", "Rejilla");
             Self::status_toggle(ui, &mut self.ortho, "ORTO", "Modo ortogonal (F8)");
             Self::status_toggle(ui, &mut self.snap, "REFENT", "Referencia a objetos (F3)");
+            let (r, resp) = ui.allocate_exact_size(egui::vec2(16.0, 20.0), egui::Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 3.0, theme::HOVER);
+            }
+            let c = r.center();
+            ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-4.0, 2.0), c + egui::vec2(4.0, 2.0), c + egui::vec2(0.0, -3.0)], theme::MUTED, egui::Stroke::NONE));
+            if resp.on_hover_text("Elegir qué referencias se usan").clicked() {
+                self.dialogs.osnap = !self.dialogs.osnap;
+            }
             ui.separator();
             ui.label(RichText::new("Escala de anotación").size(11.5).color(theme::MUTED));
             let cur = self.doc.settings.annotation_scale;
@@ -1277,7 +1404,19 @@ impl App {
                 "perfil" => self.dialogs.profile.open = true,
                 "red" => self.dialogs.network.open = true,
                 "presion" => self.dialogs.pressure.open = true,
-                "3d" => self.view3d.open = true,
+                "3d" => self.show_3d(),
+                z if z.starts_with("levantar:") => {
+                    let mut p = z[9..].split('=');
+                    if let (Some(n), Some(h)) = (p.next(), p.next().and_then(|h| h.parse().ok())) {
+                        self.view3d.opts.lift.insert(n.into(), h);
+                    }
+                }
+                z if z.starts_with("camara:") => {
+                    let v: Vec<f64> = z[7..].split(':').filter_map(|x| x.parse().ok()).collect();
+                    if let [y, p, s, x, n] = v[..] {
+                        self.view3d.look(y as f32, p as f32, s, P2::new(x, n));
+                    }
+                }
                 "plano" => self.dialogs.layout.open = true,
                 "secciones" => self.dialogs.sections.open = true,
                 "ensamblaje" => self.dialogs.assembly.open = true,
@@ -1339,11 +1478,7 @@ impl App {
     }
 
     pub fn load_sample(&mut self) {
-        self.checkpoint();
-        self.doc = crate::commands::sample_project();
-        self.path = None;
-        self.selection.clear();
-        self.changed();
+        self.replace_doc(crate::commands::sample_project(), None);
         self.zoom_extents();
         self.info("Ejemplo cargado: levantamiento, superficie, vía con corredor y secciones, red sanitaria y acueducto.");
     }
@@ -1351,10 +1486,25 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+impl App {
+    /// Un cuadro completo de la interfaz (separado de eframe para poder probarlo sin ventana).
+    pub fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+        self.link_tasks();
+        self.map_tasks();
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.window_title()));
+        self.file_tasks(&ctx);
         self.shortcuts(&ctx);
-        self.capture_typing(&ctx);
+        if self.ask.is_none() && self.orphans.is_empty() {
+            self.capture_typing(&ctx);
+        }
         self.poll_jobs(&ctx);
         self.poll_mcp(&ctx);
         egui::Panel::top("titlebar").frame(egui::Frame::default().fill(theme::TITLEBAR).inner_margin(egui::Margin::symmetric(6, 3))).show(ui, |ui| crate::ribbon::title_row(self, ui));
@@ -1397,13 +1547,36 @@ impl eframe::App for App {
             }
         }
         crate::dialogs::show_all(self, &ctx);
-        crate::view3d::show(self, &ctx);
+        crate::refs::dialogs(self, &ctx);
+        crate::refs::label_styles(self, &ctx);
+        self.file_dialogs(&ctx);
     }
+}
+
+/// Memoria aproximada que una versión guardada no comparte con la siguiente.
+fn undo_weight(a: &Project, b: &Project) -> usize {
+    let mut w = 20_000;
+    if !a.entities.same(&b.entities) {
+        w += a.entities.len() * 220;
+    }
+    if !a.points.same(&b.points) {
+        w += a.points.len() * 110;
+    }
+    if !a.surfaces.same(&b.surfaces) {
+        w += a.surfaces.iter().map(|s| s.tin.vertices.len() * 60 + s.tin.triangles.len() * 20 + s.definition.extra_points.len() * 24).sum::<usize>();
+    }
+    if !a.corridors.same(&b.corridors) {
+        w += a.corridors.iter().map(|c| c.sections.iter().map(|s| s.pts.len() * 60).sum::<usize>()).sum::<usize>();
+    }
+    if !a.layouts.same(&b.layouts) {
+        w += a.layouts.iter().filter_map(|l| l.paper_space.as_ref()).map(|p| p.entities.len() * 220).sum::<usize>();
+    }
+    w
 }
 
 /// Extensión de la parte principal del dibujo: percentiles 1–99 de los centros, ampliada al
 /// contenido que cae dentro de esa zona.
-fn robust_extents(prims: &[cota_core::cad::Prim]) -> Option<BBox> {
+pub fn robust_extents(prims: &[cota_core::cad::Prim]) -> Option<BBox> {
     if prims.len() < 50 {
         return None;
     }

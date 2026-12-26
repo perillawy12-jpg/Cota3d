@@ -1,17 +1,30 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Cota 3D — diseño civil 3D de escritorio (uso interno).
 
+#[cfg(test)]
+mod adversas;
+#[cfg(test)]
+mod ronda3;
 mod app;
 mod canvas;
 mod commands;
+mod design_tools;
 mod dialogs;
 mod dwg;
 mod edit_tools;
+mod files;
 mod mcp;
 mod icons;
 mod paper;
+mod refs;
 mod ribbon;
+mod scene;
+mod snap;
+mod textures;
 mod theme;
+mod basemap;
+mod gl3d;
+mod scene3d;
 mod view3d;
 
 /// Modos por línea de comandos (sin ventana) para conversiones por lotes:
@@ -104,6 +117,10 @@ fn main() -> eframe::Result {
             if std::env::var_os("COTA_SIN_MCP").is_none() {
                 a.mcp_rx = mcp::start_server(cc.egui_ctx.clone());
             }
+            let auto = files::Autosave::start();
+            a.orphans = auto.orphans();
+            a.autosave = Some(auto);
+            a.recent = files::recents();
             match open.as_deref() {
                 Some("--ejemplo") | Some("--sample") => a.load_sample(),
                 Some(p) => a.open_path(std::path::PathBuf::from(p)),
@@ -111,6 +128,18 @@ fn main() -> eframe::Result {
             }
             if let Ok(d) = std::env::var("COTA_DEMO") {
                 a.demo(&d);
+            }
+            // para documentación y pruebas: comandos separados por «|», igual que si se escribieran
+            if let Ok(c) = std::env::var("COTA_CMD") {
+                a.refresh_cache();
+                for l in c.split('|') {
+                    match l.trim() {
+                        "" => a.finish_tool(true),
+                        x if x.starts_with("SEL ") => a.selection = x[4..].split_whitespace().filter_map(|n| n.parse::<usize>().ok()).filter_map(|n| a.doc.entities.iter().rev().nth(n)).map(|e| cota_core::cad::ObjRef::Entity(e.id)).collect(),
+                        x => commands::run(&mut a, x),
+                    }
+                    a.refresh_cache();
+                }
             }
             Ok(Box::new(a))
         }),

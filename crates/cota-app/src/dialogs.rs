@@ -157,6 +157,17 @@ pub struct Dialogs {
     pub new_layer: String,
     pub last_cp: Option<(String, f64)>,
     pub traverse: crate::edit_tools::TraverseDlg,
+    pub grading: crate::design_tools::GradingDlg,
+    pub sheets: crate::design_tools::SheetsDlg,
+    pub osnap: bool,
+}
+
+impl Dialogs {
+    /// Al cambiar de dibujo los identificadores guardados ya no significan nada.
+    pub fn forget_objects(&mut self) {
+        let keep = (std::mem::take(&mut self.hydro), std::mem::take(&mut self.report));
+        *self = Dialogs { hydro: keep.0, report: keep.1, ..Default::default() };
+    }
 }
 
 /// Punto de deshacer agrupado: varias ediciones seguidas del mismo campo cuentan como una.
@@ -253,6 +264,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
             ObjRef::Pipe(..) => "Tubería".into(),
             ObjRef::PNode(..) => "Accesorio a presión".into(),
             ObjRef::PPipe(..) => "Tubería a presión".into(),
+            ObjRef::Tag(_) => "Etiqueta".into(),
         },
         v => format!("Todo ({})", v.len()),
     };
@@ -459,6 +471,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
             ObjRef::Pipe(nid, pid) => pipe_props(app, ui, nid, pid),
             ObjRef::PNode(nid, sid) => pnode_props(app, ui, nid, sid),
             ObjRef::PPipe(nid, pid) => ppipe_props(app, ui, nid, pid),
+            ObjRef::Tag(id) => tag_props(app, ui, id),
         }
     });
 }
@@ -558,6 +571,39 @@ fn entity_props(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 ui.label(cota_core::geom::bearing_text(cota_core::geom::azimuth(a.xy(), b.xy())));
                 ui.end_row();
             }
+            Geometry::Hatch { loops, solid, angle, spacing, cross } => {
+                ui.label("Relleno sólido");
+                ui.checkbox(solid, "");
+                ui.end_row();
+                if !*solid {
+                    ui.label("Ángulo (°)");
+                    let mut d = angle.to_degrees();
+                    if num(ui, &mut d, 1.0, 1) {
+                        *angle = d.to_radians();
+                    }
+                    ui.end_row();
+                    ui.label("Separación (m)");
+                    num(ui, spacing, 0.05, 3);
+                    *spacing = spacing.max(1e-4);
+                    ui.end_row();
+                    ui.label("Cruzado");
+                    ui.checkbox(cross, "");
+                    ui.end_row();
+                }
+                ui.label("Área");
+                let a: f64 = cota_core::cad::fill_triangles(loops).iter().map(|t| cota_core::geom::polygon_area(t).abs()).sum();
+                ui.label(format!("{:.3} m²", a));
+                ui.end_row();
+            }
+            Geometry::Arc { r, a0, a1, .. } => {
+                ui.label("Radio");
+                num(ui, r, 0.1, 3);
+                *r = r.max(1e-6);
+                ui.end_row();
+                ui.label("Ángulo");
+                ui.label(format!("{:.4}°", (*a1 - *a0).rem_euclid(std::f64::consts::TAU).to_degrees()));
+                ui.end_row();
+            }
             Geometry::Point { p } => {
                 ui.label("E / N / Z");
                 ui.horizontal(|ui| {
@@ -567,11 +613,76 @@ fn entity_props(app: &mut App, ui: &mut egui::Ui, id: u64) {
                 });
                 ui.end_row();
             }
+            Geometry::Insert(i) => {
+                ui.label("Nombre");
+                ui.label(&i.name);
+                ui.end_row();
+                ui.label("Este / Norte");
+                ui.horizontal(|ui| {
+                    let q = i.p;
+                    num(ui, &mut i.p.x, 0.1, 3);
+                    num(ui, &mut i.p.y, 0.1, 3);
+                    let d = i.p.sub(q);
+                    i.attribs.iter_mut().for_each(|a| a.p = a.p.add(d));
+                });
+                ui.end_row();
+                ui.label("Escala X / Y / Z");
+                ui.horizontal(|ui| {
+                    for s in [&mut i.sx, &mut i.sy, &mut i.sz] {
+                        let old = *s;
+                        num(ui, s, 0.05, 3);
+                        if s.abs() < 1e-6 {
+                            *s = old;
+                        }
+                    }
+                });
+                ui.end_row();
+                ui.label("Giro (°)");
+                let mut d = i.rot.to_degrees();
+                if num(ui, &mut d, 1.0, 2) {
+                    i.rot = d.to_radians();
+                }
+                ui.end_row();
+                for a in &mut i.attribs {
+                    ui.label(&a.tag);
+                    ui.text_edit_singleline(&mut a.text);
+                    ui.end_row();
+                }
+            }
+            Geometry::Image { path, u, v, .. } => {
+                ui.label("Archivo");
+                ui.label(path.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string()).on_hover_text(path.as_str());
+                ui.end_row();
+                ui.label("Ancho × alto");
+                ui.label(format!("{:.2} × {:.2} m", u.len(), v.len()));
+                ui.end_row();
+            }
+            Geometry::Mesh { v, faces } => {
+                ui.label("Vértices / caras");
+                ui.label(format!("{} / {}", v.len(), faces.len()));
+                ui.end_row();
+                ui.label("Cotas");
+                let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, p| (a.0.min(p.z), a.1.max(p.z)));
+                ui.label(format!("{lo:.2} a {hi:.2}"));
+                ui.end_row();
+            }
             _ => {}
         }
-        ui.label("Longitud");
-        ui.label(format!("{:.3} m", e.length()));
-        ui.end_row();
+        if matches!(e.geom, Geometry::Circle { .. } | Geometry::Arc { .. } | Geometry::Text { .. } | Geometry::Hatch { .. } | Geometry::Insert(_) | Geometry::Image { .. }) {
+            ui.label("Cota");
+            num(ui, &mut e.z, 0.1, 3);
+            ui.end_row();
+        }
+        if matches!(e.geom, Geometry::Line { .. } | Geometry::Polyline { .. } | Geometry::Circle { .. } | Geometry::Arc { .. }) {
+            ui.label("Altura de objeto");
+            num(ui, &mut e.thick, 0.1, 2);
+            ui.end_row();
+        }
+        if !matches!(e.geom, Geometry::Insert(_) | Geometry::Image { .. } | Geometry::Mesh { .. } | Geometry::Text { .. } | Geometry::Point { .. }) {
+            ui.label("Longitud");
+            ui.label(format!("{:.3} m", e.length()));
+            ui.end_row();
+        }
     });
     if e != before {
         cp(app, ui, &format!("e{}", id));
@@ -579,6 +690,36 @@ fn entity_props(app: &mut App, ui: &mut egui::Ui, id: u64) {
             *x = e;
         }
         app.changed();
+    }
+}
+
+fn tag_props(app: &mut App, ui: &mut egui::Ui, id: u64) {
+    let Some(t) = app.doc.tags.iter().find(|t| t.id == id).cloned() else { return };
+    use cota_core::labels::Target;
+    let k = match t.target {
+        Target::Spot { .. } => 5,
+        Target::Station { .. } => 6,
+        Target::Segment { .. } => 7,
+        Target::Area { .. } => 8,
+    };
+    ui.label(RichText::new(cota_core::labels::KINDS[k].name).strong());
+    for l in app.doc.tag_lines(&t).unwrap_or_else(|| vec!["Lo que anotaba ya no existe".into()]) {
+        ui.label(RichText::new(l).monospace());
+    }
+    ui.add_space(6.0);
+    ui.label("Texto solo para esta etiqueta");
+    let mut s = t.style.clone();
+    if ui.add(egui::TextEdit::singleline(&mut s).hint_text(app.doc.styles.get(k)).desired_width(f32::INFINITY)).changed() {
+        cp(app, ui, &format!("tag{id}"));
+        if let Some(x) = app.doc.tags.iter_mut().find(|x| x.id == id) {
+            x.style = s;
+        }
+        app.changed();
+    }
+    ui.label(RichText::new(format!("Datos: {}", cota_core::labels::KINDS[k].fields.iter().map(|f| format!("{{{f}}}")).collect::<Vec<_>>().join(" "))).color(theme::MUTED).size(11.5));
+    if ui.button("Cambiar el estilo de todas…").clicked() {
+        app.labels.kind = k;
+        app.labels.open = true;
     }
 }
 
@@ -837,12 +978,14 @@ pub fn show_all(app: &mut App, ctx: &egui::Context) {
     settings_dlg(app, ctx);
     hydrology_dlg(app, ctx);
     dxf_to_surface(app, ctx);
+    crate::design_tools::show(app, ctx);
     report_dlg(app, ctx);
     crate::edit_tools::traverse_dlg(app, ctx);
 }
 
 fn win(title: &str) -> egui::Window<'_> {
-    egui::Window::new(title).collapsible(true).resizable(true)
+    // sobre el lienzo, no encima de la cinta
+    egui::Window::new(title).collapsible(true).resizable(true).default_pos(egui::pos2(330.0, 190.0))
 }
 
 fn import_points(app: &mut App, ctx: &egui::Context) {
@@ -1070,7 +1213,7 @@ fn surface_props(app: &mut App, ctx: &egui::Context) {
             for c in cs {
                 let layer = if c.major { "C-TOPO-MAYOR" } else { "C-TOPO-MENOR" };
                 let id = app.doc.new_id();
-                app.doc.entities.push(cota_core::cad::Entity { id, layer: layer.into(), color: None, geom: Geometry::Polyline { pts: c.pts, closed: c.closed, elevation: c.elevation } });
+                app.doc.entities.push(cota_core::cad::Entity { id, layer: layer.into(), color: None, geom: Geometry::Polyline { pts: c.pts, closed: c.closed, elevation: c.elevation }, z: 0.0, thick: 0.0 });
             }
             app.changed();
             app.info(format!("{} curvas extraídas como polilíneas a su cota", n));
@@ -1159,8 +1302,8 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
         let mut del = None;
         let mut ins = None;
         egui::ScrollArea::vertical().max_height(220.0).id_salt("pis").show(ui, |ui| {
-            egui::Grid::new("pig").striped(true).num_columns(5).show(ui, |ui| {
-                for h in ["PI", "Este", "Norte", "Radio", ""] {
+            egui::Grid::new("pig").striped(true).num_columns(7).show(ui, |ui| {
+                for h in ["PI", "Este", "Norte", "Radio", "Espiral ent.", "Espiral sal.", ""] {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
@@ -1171,8 +1314,13 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
                     num(ui, &mut pi.p.y, 0.1, 3);
                     if i > 0 && i + 1 < n {
                         num(ui, &mut pi.radius, 1.0, 2);
+                        num(ui, &mut pi.spiral_in, 1.0, 2);
+                        num(ui, &mut pi.spiral_out, 1.0, 2);
+                        (pi.radius, pi.spiral_in, pi.spiral_out) = (pi.radius.max(0.0), pi.spiral_in.max(0.0), pi.spiral_out.max(0.0));
                     } else {
-                        ui.label("-");
+                        for _ in 0..3 {
+                            ui.label("-");
+                        }
                     }
                     ui.horizontal(|ui| {
                         if ui.small_button("+").on_hover_text("Insertar PI después").clicked() {
@@ -1191,7 +1339,7 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
         }
         if let Some(i) = ins {
             let p = if i + 1 < a.pis.len() { a.pis[i].p.lerp(a.pis[i + 1].p, 0.5) } else { a.pis[i].p.add(P2::new(20.0, 0.0)) };
-            a.pis.insert(i + 1, cota_core::alignment::Pi { p, radius: app.alignment_radius });
+            a.pis.insert(i + 1, cota_core::alignment::Pi { p, radius: app.alignment_radius, ..Default::default() });
         }
         let checks = a.check();
         if checks.is_empty() {
@@ -1201,6 +1349,15 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new(w).color(theme::WARN));
         }
         ui.horizontal(|ui| {
+            if ui.button("Espirales mínimas").on_hover_text("Pone en cada curva la longitud mínima de transición para la velocidad de diseño (criterios INVIAS; valores típicos, verifíquelos con el manual vigente)").clicked() {
+                let e_max = a.e_max;
+                let v = a.design_speed;
+                for pi in a.pis.iter_mut().filter(|p| p.radius > 0.0) {
+                    let l = cota_core::alignment::min_spiral(v, pi.radius, cota_core::peralte::design_e(pi.radius, v, e_max), 3.65);
+                    let l = (l / 5.0).ceil() * 5.0;
+                    (pi.spiral_in, pi.spiral_out) = (l, l);
+                }
+            }
             if ui.button("Tabla de curvas").clicked() {
                 app.dialogs.report = Some((format!("Curvas — {}", a.name), a.curve_report()));
             }
@@ -1216,11 +1373,8 @@ fn alignment_dlg(app: &mut App, ctx: &egui::Context) {
             if let Some(x) = app.doc.alignments.iter_mut().find(|x| x.id == aid) {
                 *x = a;
             }
-            // dependientes
-            let pids: Vec<u64> = app.doc.profiles.iter().filter(|p| p.alignment_id == aid && matches!(p.kind, ProfileKind::Surface { .. })).map(|p| p.id).collect();
-            for p in pids {
-                app.doc.resample_surface_profile(p);
-            }
+            // perfiles, corredores y secciones que dependen del eje
+            app.doc.refresh_alignment(aid);
             app.changed();
         }
     });
@@ -1708,6 +1862,51 @@ fn corridor_dlg(app: &mut App, ctx: &egui::Context) {
                         app.changed();
                     }
                 });
+                let mut on = c.superelevation.is_some();
+                if ui.checkbox(&mut on, "Peralte en las curvas").on_hover_text("Gira los carriles alrededor del eje según la velocidad y el peralte máximo del alineamiento").changed() {
+                    app.checkpoint();
+                    let (crown, lane) = app.lane_of(c.assembly_id);
+                    let se = if on { app.doc.alignment(c.alignment_id).map(|a| cota_core::peralte::Superelevation::compute(a, crown, lane)) } else { None };
+                    if let Some(x) = app.doc.corridors.iter_mut().find(|x| x.id == id) {
+                        x.superelevation = se;
+                    }
+                    app.doc.rebuild_corridor(id);
+                    app.doc.refresh_alignment(c.alignment_id);
+                    app.changed();
+                }
+                if let Some(mut se) = c.superelevation.clone() {
+                    let old = se.clone();
+                    egui::Grid::new(("se", id)).striped(true).num_columns(5).show(ui, |ui| {
+                        for h in ["Curva", "Giro", "Radio", "e (%)", "Peralte pleno entre"] {
+                            ui.label(RichText::new(h).strong().size(11.5));
+                        }
+                        ui.end_row();
+                        for k in &mut se.curves {
+                            ui.label(format!("PI {}", k.pi_index));
+                            ui.label(if k.rot > 0.0 { "Izquierda" } else { "Derecha" });
+                            ui.label(format!("{:.1}", k.radius));
+                            let mut e = k.e * 100.0;
+                            if ui.add(egui::DragValue::new(&mut e).speed(0.1).fixed_decimals(1).range(0.0..=15.0)).changed() {
+                                k.e = e / 100.0;
+                            }
+                            ui.label(format!("{} y {}", station_text(k.full_in), station_text(k.full_out)));
+                            ui.end_row();
+                        }
+                    });
+                    if se != old {
+                        cp(app, ui, &format!("se{}", id));
+                        if let Some(x) = app.doc.corridors.iter_mut().find(|x| x.id == id) {
+                            x.superelevation = Some(se);
+                        }
+                        app.doc.rebuild_corridor(id);
+                        app.changed();
+                    }
+                    if ui.small_button("Informe de peralte").clicked() {
+                        if let (Some(a), Some(x)) = (app.doc.alignment(c.alignment_id), app.doc.corridors.iter().find(|x| x.id == id).and_then(|x| x.superelevation.clone())) {
+                            app.dialogs.report = Some((format!("Peralte — {}", c.name), x.report(a)));
+                        }
+                    }
+                }
                 for w in c.warnings.iter().take(4) {
                     ui.label(RichText::new(w).color(theme::WARN).size(11.0));
                 }
@@ -2575,28 +2774,29 @@ fn report_dlg(app: &mut App, ctx: &egui::Context) {
             }
         });
         egui::ScrollArea::both().show(ui, |ui| {
-            // si es CSV, mostrarlo como tabla
+            // las filas separadas por comas se muestran como tabla; lo demás, como texto sin partir renglones
             let lines: Vec<&str> = text.lines().collect();
-            let is_csv = lines.first().map(|l| l.matches(',').count() >= 2).unwrap_or(false);
-            if is_csv {
-                egui::Grid::new("rep_grid").striped(true).show(ui, |ui| {
-                    for (i, l) in lines.iter().enumerate() {
-                        if l.trim().is_empty() {
-                            ui.end_row();
-                            continue;
-                        }
-                        for c in l.split(',') {
-                            if i == 0 {
-                                ui.label(RichText::new(c).strong());
-                            } else {
-                                ui.label(RichText::new(c).monospace().size(12.0));
+            let row = |l: &str| l.matches(',').count() >= 2 && !l.contains(", ");
+            let mut i = 0;
+            while i < lines.len() {
+                let j = (i..lines.len()).find(|k| row(lines[*k]) != row(lines[i])).unwrap_or(lines.len());
+                if row(lines[i]) {
+                    egui::Grid::new(("rep_grid", i)).striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                        for (k, l) in lines[i..j].iter().enumerate() {
+                            for c in l.split(',') {
+                                if k == 0 {
+                                    ui.label(RichText::new(c).strong());
+                                } else {
+                                    ui.label(RichText::new(c).monospace().size(12.0));
+                                }
                             }
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
-                });
-            } else {
-                ui.label(RichText::new(&text).monospace());
+                    });
+                } else {
+                    ui.add(egui::Label::new(RichText::new(lines[i..j].join("\n")).monospace()).extend());
+                }
+                i = j;
             }
         });
     });

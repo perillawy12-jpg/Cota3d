@@ -13,6 +13,8 @@ pub const WHITE: Color32 = Color32::from_rgb(0xF2, 0xF4, 0xF7);
 pub const BROWN: Color32 = Color32::from_rgb(0xB0, 0x82, 0x56);
 pub const PURPLE: Color32 = Color32::from_rgb(0xA0, 0x7C, 0xE0);
 
+const MUTED_LINE: Color32 = Color32::from_rgb(0x90, 0x9A, 0xA8);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     New,
@@ -66,6 +68,17 @@ pub enum Icon {
     ZoomWindow,
     Pan,
     View3d,
+    Satellite,
+    Block,
+    InsertBlock,
+    EditBlock,
+    Xref,
+    Image,
+    PointCloud,
+    Junction,
+    Roundabout,
+    LabelTag,
+    LabelStyle,
     Grid,
     Dxf,
     Dwg,
@@ -103,6 +116,21 @@ pub enum Icon {
     WaterDrop,
     Transparent,
     IdPoint,
+    Hatch,
+    Ellipse,
+    Spline,
+    Cloud,
+    Leader,
+    Chamfer,
+    Stretch,
+    AlignObj,
+    Grading,
+    Catchment,
+    Parcel,
+    SplitParcel,
+    Table,
+    Superelevation,
+    Sheets,
 }
 
 fn tri_mesh(p: &Painter, pt: &dyn Fn(f32, f32) -> Pos2, w: f32) {
@@ -415,6 +443,100 @@ pub fn paint(p: &Painter, r: Rect, ic: Icon) {
                 p.line_segment([pt(0.1, 0.9), pt(0.9, 0.7)], s(YELLOW));
             }
         }
+        Icon::Hatch => {
+            rect(p, &pt, 0.12, 0.12, 0.88, 0.88, Color32::TRANSPARENT, s(WHITE));
+            for k in 1..6 {
+                let t = k as f32 * 0.25;
+                let a = if t <= 0.76 { (0.12, 0.12 + t) } else { (0.12 + t - 0.76, 0.88) };
+                let b = if t <= 0.76 { (0.12 + t, 0.12) } else { (0.88, 0.12 + t - 0.76) };
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], thin(CYAN));
+            }
+        }
+        Icon::Ellipse => {
+            let v: Vec<(f32, f32)> = (0..=32).map(|k| (k as f32 / 32.0 * std::f32::consts::TAU).sin_cos()).map(|(a, b)| (0.5 + 0.42 * b, 0.5 + 0.24 * a)).collect();
+            polyline(p, &pt, &v, s(WHITE));
+            p.circle_filled(pt(0.5, 0.5), w * 1.3, CYAN);
+        }
+        Icon::Spline => {
+            curve(p, &pt, (0.08, 0.8), (0.3, -0.2), (0.65, 1.25), (0.92, 0.2), s(WHITE));
+            for q in [(0.08, 0.8), (0.92, 0.2)] {
+                p.circle_filled(pt(q.0, q.1), w * 1.6, CYAN);
+            }
+        }
+        Icon::Cloud => {
+            let v: Vec<(f32, f32)> = (0..=64).map(|k| k as f32 / 64.0 * std::f32::consts::TAU).map(|a| {
+                let r = 0.33 + 0.09 * (a * 4.0).sin().abs();
+                (0.5 + r * a.cos() * 1.08, 0.5 + r * a.sin() * 0.9)
+            }).collect();
+            polyline(p, &pt, &v, s(YELLOW));
+        }
+        Icon::Leader => {
+            polyline(p, &pt, &[(0.12, 0.85), (0.5, 0.4), (0.62, 0.4)], s(WHITE));
+            arrowhead(p, &pt, (0.1, 0.88), (-0.65, 0.76), 0.24, CYAN);
+            p.text(pt(0.78, 0.4), egui::Align2::CENTER_CENTER, "A", egui::FontId::proportional(side * 0.5), WHITE);
+        }
+        Icon::Chamfer => {
+            polyline(p, &pt, &[(0.12, 0.9), (0.12, 0.45)], s(WHITE));
+            polyline(p, &pt, &[(0.12, 0.45), (0.45, 0.12)], s(CYAN));
+            polyline(p, &pt, &[(0.45, 0.12), (0.9, 0.12)], s(WHITE));
+        }
+        Icon::Stretch => {
+            rect(p, &pt, 0.1, 0.28, 0.55, 0.72, Color32::TRANSPARENT, s(WHITE));
+            rect(p, &pt, 0.42, 0.16, 0.7, 0.84, Color32::from_rgba_unmultiplied(0x6C, 0xC8, 0x6A, 50), thin(GREEN));
+            p.line_segment([pt(0.55, 0.5), pt(0.85, 0.5)], s(CYAN));
+            arrowhead(p, &pt, (0.96, 0.5), (1.0, 0.0), 0.2, CYAN);
+        }
+        Icon::AlignObj => {
+            p.line_segment([pt(0.08, 0.86), pt(0.92, 0.6)], s(YELLOW));
+            poly_fill(p, &pt, &[(0.2, 0.42), (0.68, 0.27), (0.78, 0.55), (0.3, 0.7)], BLUE);
+        }
+        Icon::Grading => {
+            poly_fill(p, &pt, &[(0.04, 0.88), (0.3, 0.42), (0.7, 0.42), (0.96, 0.88)], Color32::from_rgb(0x9A, 0x6B, 0x3A));
+            p.line_segment([pt(0.3, 0.42), pt(0.7, 0.42)], Stroke::new(w * 2.2, WHITE));
+            for x in [0.14, 0.24, 0.76, 0.86] {
+                let y = if x < 0.5 { 0.88 - (x - 0.04) / 0.26 * 0.46 } else { 0.88 - (0.96 - x) / 0.26 * 0.46 };
+                p.line_segment([pt(x, y), pt(x, 0.88)], thin(YELLOW));
+            }
+        }
+        Icon::Catchment => {
+            poly_fill(p, &pt, &[(0.5, 0.95), (0.12, 0.6), (0.18, 0.2), (0.5, 0.06), (0.84, 0.2), (0.88, 0.6)], Color32::from_rgba_unmultiplied(0x6C, 0xC8, 0x6A, 90));
+            p.add(Shape::closed_line(vec![pt(0.5, 0.95), pt(0.12, 0.6), pt(0.18, 0.2), pt(0.5, 0.06), pt(0.84, 0.2), pt(0.88, 0.6)], s(GREEN)));
+            polyline(p, &pt, &[(0.5, 0.95), (0.5, 0.6), (0.36, 0.3)], s(CYAN));
+            polyline(p, &pt, &[(0.5, 0.6), (0.68, 0.32)], s(CYAN));
+        }
+        Icon::Parcel | Icon::SplitParcel => {
+            let v = [(0.1, 0.25), (0.62, 0.1), (0.92, 0.5), (0.7, 0.9), (0.16, 0.82)];
+            poly_fill(p, &pt, &v, Color32::from_rgba_unmultiplied(0xE8, 0xB8, 0x4A, 80));
+            p.add(Shape::closed_line(v.iter().map(|q| pt(q.0, q.1)).collect(), s(YELLOW)));
+            if ic == Icon::SplitParcel {
+                p.line_segment([pt(0.36, 0.17), pt(0.45, 0.87)], s(CYAN));
+            } else {
+                for q in v {
+                    p.circle_filled(pt(q.0, q.1), w * 1.4, WHITE);
+                }
+            }
+        }
+        Icon::Table => {
+            rect(p, &pt, 0.08, 0.14, 0.92, 0.86, Color32::TRANSPARENT, s(WHITE));
+            rect(p, &pt, 0.08, 0.14, 0.92, 0.36, BLUE, Stroke::NONE);
+            for y in [0.36, 0.53, 0.7] {
+                p.line_segment([pt(0.08, y), pt(0.92, y)], thin(WHITE));
+            }
+            p.line_segment([pt(0.42, 0.36), pt(0.42, 0.86)], thin(WHITE));
+        }
+        Icon::Superelevation => {
+            p.line_segment([pt(0.06, 0.78), pt(0.94, 0.38)], Stroke::new(w * 2.2, WHITE));
+            p.line_segment([pt(0.06, 0.78), pt(0.94, 0.78)], thin(MUTED_LINE));
+            p.line_segment([pt(0.5, 0.2), pt(0.5, 0.9)], thin(YELLOW));
+            p.text(pt(0.76, 0.66), egui::Align2::CENTER_CENTER, "e", egui::FontId::proportional(side * 0.36), CYAN);
+        }
+        Icon::Sheets => {
+            rect(p, &pt, 0.26, 0.06, 0.94, 0.7, Color32::from_rgb(0xB8, 0xC2, 0xD0), thin(DGREY));
+            rect(p, &pt, 0.08, 0.24, 0.76, 0.92, WHITE, thin(DGREY));
+            curve(p, &pt, (0.14, 0.5), (0.3, 0.3), (0.5, 0.6), (0.7, 0.36), thin(Color32::from_rgb(0xD0, 0x30, 0x30)));
+            p.line_segment([pt(0.08, 0.6), pt(0.76, 0.6)], thin(DGREY));
+            polyline(p, &pt, &[(0.14, 0.82), (0.32, 0.7), (0.52, 0.78), (0.7, 0.68)], thin(DGREEN));
+        }
         Icon::WaterDrop => {
             poly_fill(p, &pt, &[(0.5, 0.08), (0.75, 0.5), (0.72, 0.72), (0.5, 0.9), (0.28, 0.72), (0.25, 0.5)], BLUE);
             p.circle_filled(pt(0.42, 0.62), side * 0.07, WHITE);
@@ -543,6 +665,69 @@ pub fn paint(p: &Painter, r: Rect, ic: Icon) {
             poly_fill(p, &pt, &[(0.5, 0.1), (0.9, 0.3), (0.5, 0.5), (0.1, 0.3)], Color32::from_rgb(0x9A, 0xC8, 0xF0));
             poly_fill(p, &pt, &[(0.1, 0.3), (0.5, 0.5), (0.5, 0.92), (0.1, 0.72)], BLUE);
             poly_fill(p, &pt, &[(0.5, 0.5), (0.9, 0.3), (0.9, 0.72), (0.5, 0.92)], Color32::from_rgb(0x2B, 0x63, 0xA8));
+        }
+        Icon::Block | Icon::InsertBlock | Icon::EditBlock => {
+            for (x, y) in [(0.10, 0.12), (0.46, 0.12), (0.10, 0.48), (0.46, 0.48)] {
+                rect(p, &pt, x, y, x + 0.30, y + 0.30, Color32::from_rgba_unmultiplied(0x3D, 0x8B, 0xE0, 110), thin(CYAN));
+            }
+            match ic {
+                Icon::InsertBlock => {
+                    p.line_segment([pt(0.74, 0.62), pt(0.74, 0.96)], Stroke::new(w * 2.2, GREEN));
+                    p.line_segment([pt(0.57, 0.79), pt(0.91, 0.79)], Stroke::new(w * 2.2, GREEN));
+                }
+                Icon::EditBlock => {
+                    p.add(Shape::line(vec![pt(0.55, 0.93), pt(0.60, 0.76), pt(0.86, 0.50), pt(0.96, 0.60), pt(0.70, 0.88), pt(0.55, 0.93)], s(YELLOW)));
+                }
+                _ => {}
+            }
+        }
+        Icon::Xref => {
+            rect(p, &pt, 0.08, 0.10, 0.62, 0.70, Color32::from_rgb(0x2A, 0x31, 0x3C), thin(GREY));
+            polyline(p, &pt, &[(0.16, 0.55), (0.32, 0.34), (0.54, 0.44)], thin(GREY));
+            for (x, y) in [(0.52, 0.66), (0.72, 0.80)] {
+                rect(p, &pt, x, y - 0.10, x + 0.24, y + 0.08, Color32::TRANSPARENT, Stroke::new(w * 1.8, YELLOW));
+            }
+        }
+        Icon::Satellite => {
+            p.circle_filled(pt(0.5, 0.5), side * 0.42, Color32::from_rgb(0x2B, 0x63, 0xA8));
+            poly_fill(p, &pt, &[(0.22, 0.34), (0.44, 0.16), (0.56, 0.32), (0.44, 0.52), (0.28, 0.50)], GREEN);
+            poly_fill(p, &pt, &[(0.56, 0.50), (0.78, 0.44), (0.80, 0.66), (0.62, 0.84), (0.52, 0.66)], DGREEN);
+            p.circle_stroke(pt(0.5, 0.5), side * 0.42, thin(WHITE));
+        }
+        Icon::Image => {
+            rect(p, &pt, 0.08, 0.16, 0.92, 0.84, Color32::from_rgb(0x9A, 0xC8, 0xF0), thin(WHITE));
+            poly_fill(p, &pt, &[(0.10, 0.82), (0.36, 0.44), (0.58, 0.82)], DGREEN);
+            poly_fill(p, &pt, &[(0.42, 0.82), (0.66, 0.54), (0.90, 0.82)], GREEN);
+            p.circle_filled(pt(0.74, 0.32), side * 0.07, YELLOW);
+        }
+        Icon::PointCloud => {
+            for i in 0..26 {
+                let (x, k) = ((i * 37 % 100) as f32 / 100.0, (i * 53 % 100) as f32 / 100.0);
+                let y = 0.88 - k * (0.25 + 0.5 * (1.0 - (x - 0.5).abs() * 1.6));
+                p.circle_filled(pt(0.08 + x * 0.84, y), w * 1.15, if y < 0.45 { YELLOW } else if y < 0.68 { GREEN } else { CYAN });
+            }
+        }
+        Icon::Junction => {
+            let g = Color32::from_rgb(0x77, 0x80, 0x8C);
+            rect(p, &pt, 0.36, 0.06, 0.64, 0.94, g, Stroke::NONE);
+            rect(p, &pt, 0.06, 0.36, 0.94, 0.64, g, Stroke::NONE);
+            for (a, b) in [((0.5, 0.08), (0.5, 0.30)), ((0.5, 0.70), (0.5, 0.92)), ((0.08, 0.5), (0.30, 0.5)), ((0.70, 0.5), (0.92, 0.5))] {
+                p.line_segment([pt(a.0, a.1), pt(b.0, b.1)], thin(YELLOW));
+            }
+        }
+        Icon::Roundabout => {
+            let g = Color32::from_rgb(0x77, 0x80, 0x8C);
+            rect(p, &pt, 0.40, 0.04, 0.60, 0.96, g, Stroke::NONE);
+            rect(p, &pt, 0.04, 0.40, 0.96, 0.60, g, Stroke::NONE);
+            p.circle_filled(pt(0.5, 0.5), side * 0.32, g);
+            p.circle_filled(pt(0.5, 0.5), side * 0.15, GREEN);
+            p.circle_stroke(pt(0.5, 0.5), side * 0.235, thin(WHITE));
+        }
+        Icon::LabelTag | Icon::LabelStyle => {
+            poly_fill(p, &pt, &[(0.10, 0.30), (0.66, 0.30), (0.92, 0.52), (0.66, 0.74), (0.10, 0.74)], Color32::from_rgb(0x2A, 0x31, 0x3C));
+            p.add(Shape::closed_line(vec![pt(0.10, 0.30), pt(0.66, 0.30), pt(0.92, 0.52), pt(0.66, 0.74), pt(0.10, 0.74)], thin(YELLOW)));
+            let t = if ic == Icon::LabelTag { "12.5" } else { "{ }" };
+            p.text(pt(0.40, 0.52), egui::Align2::CENTER_CENTER, t, egui::FontId::proportional(side * 0.27), WHITE);
         }
         Icon::Grid => {
             for k in 0..4 {

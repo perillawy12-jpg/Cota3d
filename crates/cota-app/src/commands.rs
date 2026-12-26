@@ -26,6 +26,10 @@ Dibujo
   UNIR (J), DESCOMPONER (X), MATRIZ <filas> <cols> <dx> <dy>, MATRIZPOLAR <n> [ángulo]
   LISTAR (LI), ID, ENCUADRE (P), REGEN (RE), PURGAR (PU)
 
+  SOMBREADO (H), ELIPSE (EL), SPLINE (SPL), NUBE, DIRECTRIZ <texto> (LE)
+  CHAFLAN <d1> [d2] (CHA), ESTIRAR (S), ALINEAR, INSERTARTABLA <tipo> (TB)
+  Arrastre los cuadros azules de un objeto designado para modificarlo
+
 Comandos transparentes (mientras se pide un punto)
   'NE norte este · 'BD rumbo dist · 'ZD azimut dist · 'AD ángulo dist
   'PD dist · 'SO abscisa desplaz · 'PN número · @dx,dy · @d<ang
@@ -52,7 +56,33 @@ Ferroviario
   PERALTEFERRO <km/h> [trocha]      Peralte de equilibrio y aplicado por curva
   RIELES [trocha]                   Líneas de riel izquierdo, eje y derecho
 
+  INTERSECCION, GLORIETA            Bordes con radios, isletas, cotas y superficie; siguen a sus ejes
+  ETIQUETA COTA|ABSCISA|LINDERO|AREA   Etiqueta que se actualiza sola;  ESTILOETIQUETA cambia el texto
+
+Bloques, referencias y nubes
+  BLOQUE <nombre>, INSERTAR <nombre>, BLOQUES, EDITARBLOQUE, GUARDARBLOQUE
+  REFX, ENLAZARX <archivo>          Referencias externas DWG, DXF o .cota
+  ENLAZARIMG <archivo>              Ortofoto o imagen (usa su archivo .tfw, .jgw… si lo trae)
+  NUBEPUNTOS <archivo>, NUBES, NUBETERRENO <cada cuánto> <pendiente> <ancho>
+
+Mapa de fondo (necesita internet)
+  MAPA                              Enciende o apaga la foto satelital debajo del dibujo
+  MAPA HIBRIDO | CALLES             Con nombres de calles, o solo calles
+  MAPA UBICAR                       Para dibujos en coordenadas locales
+  MAPA FIJAR                        Deja la foto como imagen: sirve sin internet y sale en el PDF
+
+Vista 3D
+  VISOR3D (3D)                      Todo el proyecto en 3D: plano, terreno, redes, nubes
+  ALTURAOBJETO <m>, ELEVAR <cota>   Levanta o sube los objetos designados
+  TERRENOPLANO                      Superficie con las curvas de nivel del plano
+
+  EXPLANACION                       Plataforma con taludes hasta el terreno; busca la cota que compensa
+  CUENCA                            Área aportante a un punto, recorrido más largo y Tc
+  LOTE [nombre], DIVIDIRLOTE <m²>   Linderos, áreas y división de predios
+
 Vías
+  PERALTE                           Peralte de los carriles en las curvas
+  PLANTAPERFIL                      Hojas planta-perfil automáticas
   ALINEAMIENTO / ALIGNMENT (AL)     Alineamiento por PI (radio por defecto: ALINEAMIENTO <radio>)
   ALINPOL                           Alineamiento desde polilínea seleccionada
   EDITARALIN                        Tabla de PI, radios, velocidad, chequeos e informes
@@ -80,7 +110,8 @@ Planos y archivos
 
 Durante un comando puede escribir coordenadas absolutas (x,y), relativas (@dx,dy)
 o polares (@dist<ángulo). Enter o clic derecho termina; Esc cancela.
-F3 activa/desactiva referencias a objetos; F8 el modo ortogonal.
+El programa guarda una copia automática cada 2 minutos; si se cierra mal, la ofrece al volver a abrir.
+F3 activa/desactiva referencias a objetos (REFENT elige cuáles); F8 el modo ortogonal.
 Rueda: zoom en el cursor. Botón central o derecho arrastrando: encuadre.";
 
 /// Comandos para el autocompletado de la línea de comandos: (nombre, alias, descripción).
@@ -118,6 +149,43 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("FIGURAS", "FIGURES", "Líneas por código de descripción: FIGURAS [códigos]"),
     ("PERALTEFERRO", "CANT", "Peralte ferroviario: PERALTEFERRO <km/h> [trocha mm]"),
     ("RIELES", "RAILLINES", "Líneas de riel del alineamiento: RIELES [trocha mm]"),
+    ("SOMBREADO", "H, HATCH", "Sombreado: SOMBREADO [SOLIDO|ANSI31|ANSI37|RED] [separación] [ángulo]"),
+    ("ELIPSE", "EL, ELLIPSE", "Elipse por centro y semiejes"),
+    ("SPLINE", "SPL", "Curva suave por puntos"),
+    ("NUBE", "REVCLOUD", "Nube de revisión"),
+    ("DIRECTRIZ", "LE, LEADER", "Flecha con texto: DIRECTRIZ <texto>"),
+    ("CHAFLAN", "CHA, CHAMFER", "Chaflán de dos líneas: CHAFLAN <d1> [d2]"),
+    ("ESTIRAR", "S, STRETCH", "Mover los vértices que encierra una ventana"),
+    ("EXPLANACION", "GRADING", "Plataforma con taludes, volúmenes y cota que compensa"),
+    ("MAPA", "GEOMAP, SATELITE", "Foto satelital de fondo: SATELITE, HIBRIDO, CALLES, UBICAR, FIJAR o NO"),
+    ("INTERSECCION", "INTERSECTION", "Intersección de dos ejes con radios y superficie"),
+    ("GLORIETA", "ROUNDABOUT", "Glorieta con entradas, salidas e isletas"),
+    ("BLOQUE", "BLOCK", "Convierte lo designado en un bloque"),
+    ("INSERTAR", "I, INSERT", "Inserta un bloque"),
+    ("BLOQUES", "BLOCKPALETTE", "Lista de bloques, atributos y limpieza"),
+    ("EDITARBLOQUE", "BE, BEDIT, REFEDIT", "Edita un bloque en su sitio"),
+    ("GUARDARBLOQUE", "BCLOSE, REFCLOSE", "Termina la edición y guarda el bloque"),
+    ("CANCELARBLOQUE", "", "Termina la edición sin guardar"),
+    ("REFX", "XR, XREF", "Administrador de referencias externas"),
+    ("ENLAZARX", "XA, XATTACH", "Enlaza un DWG, DXF o .cota como referencia"),
+    ("ENLAZARIMG", "IMAGEATTACH, ORTOFOTO", "Pone una imagen u ortofoto"),
+    ("NUBEPUNTOS", "POINTCLOUDATTACH", "Carga una nube LAS, LAZ o XYZ"),
+    ("NUBES", "POINTCLOUDMANAGER", "Administrador de nubes de puntos"),
+    ("NUBETERRENO", "SURFACEFROMPOINTCLOUD", "Superficie del terreno de una nube: separación pendiente ancho"),
+    ("TERRENOPLANO", "", "Superficie con las curvas de nivel del plano"),
+    ("ALTURAOBJETO", "THICKNESS", "Altura de los objetos designados (paredes en 3D)"),
+    ("ELEVAR", "ELEV", "Pone los objetos designados en una cota"),
+    ("ETIQUETA", "LABEL, ADDLABELS", "Etiqueta de COTA, ABSCISA, LINDERO o AREA"),
+    ("ESTILOETIQUETA", "LABELSTYLE", "Cambia el texto de las etiquetas"),
+    ("CUENCA", "CATCHMENT", "Área que drena a un punto, recorrido y Tc"),
+    ("LOTE", "PARCEL", "Rotular lotes y cuadro de linderos: LOTE [nombre]"),
+    ("DIVIDIRLOTE", "SPLITPARCEL", "Partir un lote por área: DIVIDIRLOTE <m²>"),
+    ("INSERTARTABLA", "TB, TABLE", "Tabla en el dibujo: CURVAS | PUNTOS | TUBOS | POZOS | LINDEROS"),
+    ("PERALTE", "SUPERELEVATION", "Peralte de carriles en el corredor"),
+    ("PLANTAPERFIL", "HOJAS, CREATESHEETS", "Hojas planta-perfil a lo largo de un eje"),
+    ("REFENT", "OS, OSNAP", "Elegir las referencias a objetos"),
+    ("RECUPERAR", "RECOVER", "Copias de una sesión que se cerró sin guardar"),
+    ("INICIO", "START", "Pantalla de inicio con los archivos recientes"),
     ("COBERTURA", "", "Qué herramientas de Civil 3D tiene Cota 3D"),
     ("CARGARCIVIL", "", "Aplicar los objetos de Civil 3D de un DWG que terminó de convertirse"),
     ("BORRAR", "B, E, ERASE", "Borrar la selección"),
@@ -139,6 +207,7 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("CONTORNO", "BOUNDARY", "Contorno de superficie"),
     ("COTAPUNTO", "ID, SPOT", "Cota y pendiente en un punto"),
     ("ALINEAMIENTO", "AL, ALIGNMENT", "Alineamiento por PI"),
+    ("ALINEAR", "ALIGN", "Mover y girar la selección con dos pares de puntos"),
     ("ALINPOL", "", "Alineamiento desde polilínea"),
     ("EDITARALIN", "EDITALIGNMENT", "Editar alineamiento"),
     ("PERFIL", "PROFILE", "Perfiles y vista de perfil"),
@@ -152,13 +221,14 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
     ("HIDROLOGIA", "HYDROLOGY", "Método racional"),
     ("CANTIDADES", "QUANTITIES", "Informe de cantidades"),
     ("PLANO", "LAYOUT, PDF", "Presentaciones y PDF"),
-    ("ABRIRDWG", "IMPORTARDWG, DWGIN", "Abrir un dibujo DWG"),
+    ("ABRIRDWG", "", "Abrir un dibujo DWG"),
+    ("INSERTARDWG", "IMPORTARDWG, DWGIN", "Agregar un DWG al dibujo actual"),
     ("GUARDARDWG", "EXPORTARDWG, DWGOUT", "Guardar como DWG: GUARDARDWG [2018|2013|2010|2007|2004|2000]"),
     ("CONVERTIDORDWG", "DWGCONVERTER", "Ver el convertidor DWG en uso"),
     ("EXPORTARDXF", "DXFOUT", "Exportar DXF"),
     ("EXPORTARLANDXML", "LANDXMLOUT", "Exportar LandXML"),
     ("EXPORTARPUNTOS", "EXPORTPOINTS", "Exportar puntos CSV"),
-    ("IMPORTARDXF", "DXFIN", "Importar DXF"),
+    ("IMPORTARDXF", "DXFIN", "Agregar un DXF al dibujo actual"),
     ("IMPORTARLANDXML", "LANDXMLIN", "Importar LandXML"),
     ("GUARDAR", "SAVE", "Guardar"),
     ("ABRIR", "OPEN", "Abrir"),
@@ -177,7 +247,7 @@ pub const COMMAND_LIST: &[(&str, &str, &str)] = &[
 
 /// Comandos que reciben argumentos en la misma línea: en ellos el espacio no ejecuta.
 pub fn takes_args(word: &str) -> bool {
-    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z" | "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT" | "POLIGONO" | "POL" | "POLYGON" | "DESFASE" | "O" | "OFFSET" | "EMPALME" | "F" | "FILLET" | "MATRIZ" | "AR" | "ARRAYRECT" | "MATRIZPOLAR" | "ARRAYPOLAR" | "FIGURAS" | "FIGURES" | "PERALTEFERRO" | "CANT" | "RIELES" | "RAILLINES")
+    matches!(word.to_uppercase().as_str(), "TEXTO" | "TEXT" | "T" | "DTEXT" | "ALINEAMIENTO" | "ALIGNMENT" | "AL" | "ZOOM" | "Z" | "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT" | "POLIGONO" | "POL" | "POLYGON" | "DESFASE" | "O" | "OFFSET" | "EMPALME" | "F" | "FILLET" | "MATRIZ" | "AR" | "ARRAYRECT" | "MATRIZPOLAR" | "ARRAYPOLAR" | "FIGURAS" | "FIGURES" | "PERALTEFERRO" | "CANT" | "RIELES" | "RAILLINES" | "SOMBREADO" | "H" | "HATCH" | "DIRECTRIZ" | "LE" | "LEADER" | "CHAFLAN" | "CHA" | "CHAMFER" | "LOTE" | "PARCEL" | "DIVIDIRLOTE" | "INSERTARTABLA" | "TB" | "TABLA" | "TABLE")
 }
 
 /// Sugerencias para lo escrito (por nombre o alias).
@@ -236,7 +306,7 @@ fn last_tool_point(t: &Tool) -> Option<P2> {
         Tool::Line(p) | Tool::Polyline(p) | Tool::Alignment(p) | Tool::Distance(p) | Tool::Area(p) | Tool::Dim(p) | Tool::Circle(p) | Tool::Arc(p) => p.last().copied(),
         Tool::Breakline { pts, .. } | Tool::Boundary { pts, .. } => pts.last().copied(),
         Tool::Move { base } | Tool::Copy { base } | Tool::Rotate { base } | Tool::Scale { base } => *base,
-        Tool::Mirror(p) => p.last().copied(),
+        Tool::Mirror(p) | Tool::Ellipse(p) | Tool::Spline(p) | Tool::Leader(p) | Tool::Stretch(p) | Tool::AlignObjs(p) | Tool::Cloud(p) => p.last().copied(),
         Tool::Rect(p) => p.last().copied(),
         Tool::Polygon { center, .. } => *center,
         Tool::Pan(a) => *a,
@@ -381,6 +451,9 @@ pub fn run(app: &mut App, input: &str) {
 
 /// Ejecuta un comando conocido; devuelve false si el nombre no existe.
 fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
+    if app.refs_command(cmd, args) || app.label_command(cmd, args) {
+        return true;
+    }
     let arg_f = |i: usize| args.get(i).and_then(|s| s.replace(',', ".").parse::<f64>().ok());
     match cmd {
         "LINEA" | "LINE" | "L" => app.set_tool(Tool::Line(vec![])),
@@ -501,16 +574,20 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
             let n = format!("{}.xml", app.doc.name);
             app.save_bytes(&n, ("LandXML", "xml"), x.as_bytes());
         }
-        "GUARDAR" | "SAVE" | "QSAVE" => app.save(false),
-        "GUARDARCOMO" | "SAVEAS" => app.save(true),
-        "ABRIR" | "OPEN" => app.open_dialog(),
-        "NUEVO" | "NEW" => app.new_project(),
+        "GUARDAR" | "SAVE" | "QSAVE" => {
+            app.save(false);
+        }
+        "GUARDARCOMO" | "SAVEAS" => {
+            app.save(true);
+        }
+        "ABRIR" | "OPEN" => app.request(crate::files::Pending::OpenDialog),
+        "NUEVO" | "NEW" => app.request(crate::files::Pending::New),
         "CANTIDADES" | "QUANTITIES" => {
             let r = app.doc.quantities_report();
             app.dialogs.report = Some(("Informe de cantidades".into(), r));
         }
-        "VISOR3D" | "3D" | "ORBIT" => app.view3d.open = true,
-        "EJEMPLO" | "SAMPLE" => app.load_sample(),
+        "VISOR3D" | "3D" | "ORBIT" => app.show_3d(),
+        "EJEMPLO" | "SAMPLE" => app.request(crate::files::Pending::Sample),
         "RECALCULAR" | "REBUILD" | "REGEN" => {
             app.checkpoint();
             for m in app.doc.rebuild_all() {
@@ -525,9 +602,14 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
         "REJILLA" | "GRID" => app.grid = !app.grid,
         "CONFIG" | "OPCIONES" | "SETTINGS" => app.dialogs.settings = true,
         "DESDEDXF" => app.dialogs.dxf_to_surface = true,
-        "ABRIRDWG" | "IMPORTARDWG" | "DWGIN" => {
+        "ABRIRDWG" => {
             if let Some(p) = rfd::FileDialog::new().add_filter("Dibujo DWG", &["dwg"]).pick_file() {
-                app.start_open_dwg(p);
+                app.open_path(p);
+            }
+        }
+        "INSERTARDWG" | "IMPORTARDWG" | "DWGIN" => {
+            if let Some(p) = rfd::FileDialog::new().add_filter("Dibujo DWG", &["dwg"]).pick_file() {
+                app.insert_path(p);
             }
         }
         "GUARDARDWG" | "EXPORTARDWG" | "DWGOUT" => {
@@ -549,7 +631,7 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
         }
         "IMPORTARDXF" | "DXFIN" => {
             if let Some(p) = rfd::FileDialog::new().add_filter("DXF", &["dxf"]).pick_file() {
-                app.open_path(p);
+                app.insert_path(p);
             }
         }
         "IMPORTARLANDXML" | "LANDXMLIN" => {
@@ -645,6 +727,51 @@ fn dispatch(app: &mut App, cmd: &str, args: &[String]) -> bool {
         "POLIGONAL" | "TRAVERSE" => app.dialogs.traverse.open = true,
         "FIGURAS" | "FIGURES" => app.make_figures(args),
         "PERALTEFERRO" | "CANT" => app.rail_cant(arg_f(0).unwrap_or(80.0), arg_f(1).unwrap_or(1435.0)),
+        "SOMBREADO" | "H" | "HATCH" | "BHATCH" => app.cmd_hatch(args),
+        "ELIPSE" | "EL" | "ELLIPSE" => app.set_tool(Tool::Ellipse(vec![])),
+        "SPLINE" | "SPL" | "CURVA" => app.set_tool(Tool::Spline(vec![])),
+        "NUBE" | "NUBEREV" | "REVCLOUD" => app.set_tool(Tool::Cloud(vec![])),
+        "DIRECTRIZ" | "LE" | "LEADER" | "QLEADER" | "MLEADER" => {
+            if !args.is_empty() {
+                app.text_value = args.join(" ");
+            }
+            app.info(format!("Texto de la directriz: «{}» (cámbielo con DIRECTRIZ <texto>)", app.text_value));
+            app.set_tool(Tool::Leader(vec![]));
+        }
+        "CHAFLAN" | "CHA" | "CHAMFER" => {
+            let d1 = arg_f(0).filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(1.0);
+            let d2 = arg_f(1).filter(|d| d.is_finite() && *d >= 0.0).unwrap_or(d1);
+            app.set_tool(Tool::Chamfer { d1, d2, first: None });
+        }
+        "ESTIRAR" | "S" | "STRETCH" => app.set_tool(Tool::Stretch(vec![])),
+        "ALINEAR" | "ALIGN" => sel_tool(app, Tool::AlignObjs(vec![])),
+        "EXPLANACION" | "GRADING" | "EXPLA" => app.dialogs.grading.open = true,
+        "CUENCA" | "CATCHMENT" => {
+            if app.doc.surfaces.is_empty() {
+                app.warn("No hay superficies");
+            } else {
+                app.set_tool(Tool::Catchment);
+            }
+        }
+        "LOTE" | "PARCELA" | "PARCEL" => app.cmd_parcel(&args.join(" ")),
+        "DIVIDIRLOTE" | "SPLITPARCEL" => app.cmd_split_parcel(arg_f(0)),
+        "INSERTARTABLA" | "TABLA" | "TABLE" | "TB" => app.cmd_table(args.first().map(|s| s.as_str()).unwrap_or("")),
+        "TABLALINDEROS" => app.cmd_table("LINDEROS"),
+        "PERALTE" | "SUPERELEVATION" => app.cmd_superelevation(),
+        "PLANTAPERFIL" | "HOJAS" | "CREATESHEETS" => app.dialogs.sheets.open = true,
+        "REFENT" | "OSNAP" | "OS" => app.dialogs.osnap = true,
+        "RECUPERAR" | "RECOVER" => {
+            app.orphans = app.autosave.as_ref().map(|a| a.orphans()).unwrap_or_default();
+            if app.orphans.is_empty() {
+                app.info("No hay copias de recuperación pendientes");
+            }
+        }
+        "INICIO" | "START" => {
+            app.show_start = true;
+            if !app.is_blank() {
+                app.info("La pantalla de inicio aparece con el dibujo vacío (NUEVO)");
+            }
+        }
         "RIELES" | "RAILLINES" => app.rail_lines(arg_f(0).unwrap_or(1435.0)),
         _ => return false,
     }

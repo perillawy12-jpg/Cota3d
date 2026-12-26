@@ -125,6 +125,8 @@ pub struct VolumeResult {
 
 pub struct BuildReport {
     pub duplicates: usize,
+    /// Puntos o vértices con coordenadas no finitas, descartados.
+    pub invalid: usize,
     pub breaklines_added: usize,
     pub warnings: Vec<String>,
 }
@@ -132,11 +134,34 @@ pub struct BuildReport {
 impl Tin {
     /// Triangula puntos (con líneas de quiebre opcionales).
     pub fn build(points: &[P3], breaklines: &[Vec<P3>], boundary: Option<&[P2]>, max_edge: f64) -> (Tin, BuildReport) {
+        // se triangula cerca del origen: con coordenadas de 7 cifras (MAGNA-SIRGAS) dos líneas casi alineadas
+        // que se cruzan hacían fallar al triangulador y con él a todo el programa
+        let o = points.iter().chain(breaklines.iter().flatten()).find(|p| p.x.is_finite() && p.y.is_finite()).map(|p| P2::new(p.x.floor(), p.y.floor())).unwrap_or_default();
+        let near = |p: &P3| P3::new(p.x - o.x, p.y - o.y, p.z);
+        let pts: Vec<P3> = points.iter().map(near).collect();
+        let bls: Vec<Vec<P3>> = breaklines.iter().map(|b| b.iter().map(near).collect()).collect();
+        let bd: Option<Vec<P2>> = boundary.map(|b| b.iter().map(|p| p.sub(o)).collect());
+        let run = |split: bool| std::panic::catch_unwind(|| Self::build_near(&pts, &bls, bd.as_deref(), max_edge, split));
+        let (mut tin, rep) = run(true).or_else(|_| {
+            run(false).map(|mut r| {
+                r.1.warnings.push("Hay líneas de quiebre que se cruzan casi alineadas: donde chocan se conservó la primera.".into());
+                r
+            })
+        }).unwrap_or_else(|_| (Tin::default(), BuildReport { duplicates: 0, invalid: 0, breaklines_added: 0, warnings: vec!["No se pudo triangular: revise si hay líneas de quiebre repetidas o cruzadas.".into()] }));
+        for v in &mut tin.vertices {
+            (v.x, v.y) = (v.x + o.x, v.y + o.y);
+        }
+        tin.rebuild_index();
+        (tin, rep)
+    }
+
+    fn build_near(points: &[P3], breaklines: &[Vec<P3>], boundary: Option<&[P2]>, max_edge: f64, split: bool) -> (Tin, BuildReport) {
         let mut cdt: ConstrainedDelaunayTriangulation<V> = ConstrainedDelaunayTriangulation::new();
-        let mut rep = BuildReport { duplicates: 0, breaklines_added: 0, warnings: vec![] };
+        let mut rep = BuildReport { duplicates: 0, invalid: 0, breaklines_added: 0, warnings: vec![] };
         let mut seen: HashMap<(i64, i64), ()> = HashMap::new();
         for p in points {
             if !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite() {
+                rep.invalid += 1;
                 continue;
             }
             let key = ((p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64);
@@ -150,54 +175,54 @@ impl Tin {
             if bl.len() < 2 {
                 continue;
             }
-            let mut handles = Vec::new();
+            // cada vértice viaja con su manejador: si uno se descarta (cota no finita) las cotas de los
+            // tramos siguientes no se corren
+            let mut handles: Vec<(spade::handles::FixedVertexHandle, P3)> = Vec::new();
             for p in bl {
-                if let Ok(h) = cdt.insert(V { p: Point2::new(p.x, p.y), z: p.z }) {
-                    handles.push(h);
-                }
-            }
-            for (i, w) in handles.windows(2).enumerate() {
-                if w[0] == w[1] {
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                    rep.invalid += 1;
                     continue;
                 }
-                let (a, b) = (bl[i], bl[(i + 1).min(bl.len() - 1)]);
+                if let Ok(h) = cdt.insert(V { p: Point2::new(p.x, p.y), z: p.z }) {
+                    handles.push((h, *p));
+                }
+            }
+            for w in handles.windows(2) {
+                if w[0].0 == w[1].0 {
+                    continue;
+                }
+                let (a, b) = (w[0].1, w[1].1);
                 let ctor = move |q: Point2<f64>| {
                     let l = (b.x - a.x).hypot(b.y - a.y);
                     let t = if l < 1e-12 { 0.0 } else { ((q.x - a.x).hypot(q.y - a.y) / l).clamp(0.0, 1.0) };
                     V { p: q, z: a.z + (b.z - a.z) * t }
                 };
-                cdt.add_constraint_and_split(w[0], w[1], ctor);
+                if split {
+                    cdt.add_constraint_and_split(w[0].0, w[1].0, ctor);
+                } else if cdt.can_add_constraint(w[0].0, w[1].0) {
+                    cdt.add_constraint(w[0].0, w[1].0);
+                }
             }
             rep.breaklines_added += 1;
         }
-        let mut vertices = Vec::with_capacity(cdt.num_vertices());
-        let mut map = vec![0u32; cdt.num_vertices()];
-        for v in cdt.vertices() {
-            map[v.fix().index()] = vertices.len() as u32;
-            let d = v.data();
-            vertices.push(P3::new(d.p.x, d.p.y, d.z));
+        let mut tin = extract(&cdt);
+        if max_edge > 0.0 {
+            let v = &tin.vertices;
+            let long = |i: u32, j: u32| v[i as usize].xy().dist(v[j as usize].xy()) > max_edge;
+            tin.triangles.retain(|t| !(long(t[0], t[1]) || long(t[1], t[2]) || long(t[2], t[0])));
         }
-        let mut triangles = Vec::with_capacity(cdt.num_inner_faces());
-        for f in cdt.inner_faces() {
-            let vs = f.vertices();
-            let t = [map[vs[0].fix().index()], map[vs[1].fix().index()], map[vs[2].fix().index()]];
-            let (a, b, c) = (vertices[t[0] as usize], vertices[t[1] as usize], vertices[t[2] as usize]);
-            if max_edge > 0.0 && (a.xy().dist(b.xy()) > max_edge || b.xy().dist(c.xy()) > max_edge || c.xy().dist(a.xy()) > max_edge) {
-                continue;
-            }
-            if let Some(bd) = boundary {
-                let cen = P2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
-                if !point_in_polygon(cen, bd) {
-                    continue;
-                }
-            }
-            triangles.push(t);
-        }
-        if vertices.len() < 3 {
-            rep.warnings.push("Se necesitan al menos 3 puntos no colineales para crear la superficie.".into());
-        }
-        let mut tin = Tin { vertices, triangles, index: None };
         tin.rebuild_index();
+        if let Some(bd) = boundary.filter(|b| b.len() >= 3) {
+            tin = clip_to_boundary(cdt, tin, bd, split);
+        }
+        if rep.invalid > 0 {
+            rep.warnings.push(format!("Se descartaron {} puntos con coordenadas o cota no válidas", rep.invalid));
+        }
+        if tin.vertices.len() < 3 {
+            rep.warnings.push("Se necesitan al menos 3 puntos no colineales para crear la superficie.".into());
+        } else if tin.triangles.is_empty() {
+            rep.warnings.push("La superficie quedó sin triángulos: revise si los puntos son colineales, el contorno o la longitud máxima de lado.".into());
+        }
         (tin, rep)
     }
 
@@ -272,6 +297,70 @@ impl Tin {
         None
     }
 
+    /// Triángulos cuyas celdas tocan la caja (sin repetir).
+    fn candidates(&self, b: &BBox, seen: &mut Vec<u32>, stamp: u32, out: &mut Vec<u32>) {
+        out.clear();
+        let Some(idx) = self.index.as_ref() else { return };
+        let cx = |x: f64| ((x - idx.origin.x) / idx.cell).floor();
+        let cy = |y: f64| ((y - idx.origin.y) / idx.cell).floor();
+        if cx(b.max.x) < 0.0 || cy(b.max.y) < 0.0 || cx(b.min.x) > idx.nx as f64 || cy(b.min.y) > idx.ny as f64 {
+            return;
+        }
+        let (x0, x1) = ((cx(b.min.x).max(0.0) as usize).min(idx.nx - 1), (cx(b.max.x).max(0.0) as usize).min(idx.nx - 1));
+        let (y0, y1) = ((cy(b.min.y).max(0.0) as usize).min(idx.ny - 1), (cy(b.max.y).max(0.0) as usize).min(idx.ny - 1));
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                for &t in &idx.cells[y * idx.nx + x] {
+                    if seen[t as usize] != stamp {
+                        seen[t as usize] = stamp;
+                        out.push(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Corte exacto de la superficie por el segmento a–b: tramos continuos de (distancia, cota) con un
+    /// punto en cada arista cruzada. Un hueco de la superficie separa los tramos.
+    pub fn cut(&self, a: P2, b: P2) -> Vec<Vec<(f64, f64)>> {
+        let len = a.dist(b);
+        let Some(idx) = self.index.as_ref() else { return vec![] };
+        if len < 1e-9 {
+            return vec![];
+        }
+        // recorrer el segmento por tramos del tamaño de una celda para no revisar toda la malla
+        let n = ((len / idx.cell).ceil() as usize).clamp(1, 100_000);
+        let mut seen = vec![0u32; self.triangles.len()];
+        let mut cand = Vec::new();
+        let mut spans: Vec<(f64, f64, f64, f64)> = Vec::new();
+        for k in 0..n {
+            let bb = BBox::from_points([a.lerp(b, k as f64 / n as f64), a.lerp(b, (k + 1) as f64 / n as f64)]);
+            self.candidates(&bb, &mut seen, 1, &mut cand);
+            for &ti in &cand {
+                let tr = self.tri(ti as usize);
+                if let Some((t0, t1)) = clip_segment(a, b, [tr[0].xy(), tr[1].xy(), tr[2].xy()]) {
+                    if (t1 - t0) * len > 1e-7 {
+                        let z = Plane::of(tr);
+                        spans.push((t0 * len, t1 * len, z.at(a.lerp(b, t0)), z.at(a.lerp(b, t1))));
+                    }
+                }
+            }
+        }
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        let mut out: Vec<Vec<(f64, f64)>> = Vec::new();
+        for (s0, s1, z0, z1) in spans {
+            match out.last_mut() {
+                Some(run) if s0 <= run[run.len() - 1].0 + 1e-6 => {
+                    if s1 > run[run.len() - 1].0 + 1e-7 {
+                        run.push((s1, z1));
+                    }
+                }
+                _ => out.push(vec![(s0, z0), (s1, z1)]),
+            }
+        }
+        out
+    }
+
     pub fn elevation_at(&self, p: P2) -> Option<f64> {
         let ti = self.find_triangle(p)?;
         let [a, b, c] = self.tri(ti);
@@ -316,7 +405,7 @@ impl Tin {
         let mut acc = 0.0;
         for w in pts.windows(2) {
             let l = w[0].dist(w[1]);
-            let n = ((l / step).ceil() as usize).max(1);
+            let n = ((l / step).ceil() as usize).clamp(1, 200_000);
             for k in 0..n {
                 let t = k as f64 / n as f64;
                 out.push((acc + l * t, self.elevation_at(w[0].lerp(w[1], t))));
@@ -508,53 +597,52 @@ impl Tin {
 
     /// Volumen respecto a otra superficie (self = base/existente, other = comparación/diseño).
     /// Corte = donde el diseño está por debajo del existente.
+    ///
+    /// Es exacto: superpone cada triángulo de una TIN con los de la otra y en cada polígono común integra
+    /// la diferencia de los dos planos. (Antes se muestreaba una malla y una zanja angosta desaparecía.)
     pub fn volume_vs(&self, other: &Tin) -> VolumeResult {
-        let mut pts: Vec<P3> = Vec::new();
-        for v in &self.vertices {
-            if let Some(z2) = other.elevation_at(v.xy()) {
-                pts.push(P3::new(v.x, v.y, z2 - v.z));
-            }
-        }
-        for v in &other.vertices {
-            if let Some(z1) = self.elevation_at(v.xy()) {
-                pts.push(P3::new(v.x, v.y, v.z - z1));
-            }
-        }
-        // Densificar con una malla para captar cruces de aristas.
-        let bb = {
-            let mut b = self.bbox();
-            let o = other.bbox();
-            b = BBox { min: P2::new(b.min.x.max(o.min.x), b.min.y.max(o.min.y)), max: P2::new(b.max.x.min(o.max.x), b.max.y.min(o.max.y)) };
-            b
-        };
-        if bb.width() > 0.0 && bb.height() > 0.0 {
-            let n = 120.0;
-            let step = (bb.width().max(bb.height()) / n).max(0.25);
-            let mut y = bb.min.y;
-            while y <= bb.max.y {
-                let mut x = bb.min.x;
-                while x <= bb.max.x {
-                    let p = P2::new(x, y);
-                    if let (Some(a), Some(b)) = (self.elevation_at(p), other.elevation_at(p)) {
-                        pts.push(P3::new(x, y, b - a));
-                    }
-                    x += step;
-                }
-                y += step;
-            }
-        }
-        let (diff, _) = Tin::build(&pts, &[], None, 0.0);
         let mut r = VolumeResult::default();
-        for i in 0..diff.triangles.len() {
-            let tr = diff.tri(i);
-            let cen = P2::new((tr[0].x + tr[1].x + tr[2].x) / 3.0, (tr[0].y + tr[1].y + tr[2].y) / 3.0);
-            if self.find_triangle(cen).is_none() || other.find_triangle(cen).is_none() {
+        let mut seen = vec![0u32; other.triangles.len()];
+        let mut cand = Vec::new();
+        let mut poly: Vec<P2> = Vec::with_capacity(8);
+        let mut tmp: Vec<P2> = Vec::with_capacity(8);
+        for i in 0..self.triangles.len() {
+            let ta = self.tri(i);
+            let bb = BBox::from_points(ta.iter().map(|p| p.xy()));
+            other.candidates(&bb, &mut seen, i as u32 + 1, &mut cand);
+            if cand.is_empty() {
                 continue;
             }
-            let (f, c) = prism_split(tri_area2d(tr), tr[0].z, tr[1].z, tr[2].z);
-            r.fill += f;
-            r.cut += c;
-            r.area += tri_area2d(tr);
+            // coordenadas locales: los productos cruzados con millones pierden precisión
+            let o = ta[0].xy();
+            let loc = |t: [P3; 3]| t.map(|p| P3::new(p.x - o.x, p.y - o.y, p.z));
+            let la = ccw(loc(ta));
+            let pa = Plane::of(la);
+            for &j in &cand {
+                let lb = ccw(loc(other.tri(j as usize)));
+                poly.clear();
+                poly.extend(la.iter().map(|p| p.xy()));
+                for e in 0..3 {
+                    clip_half(&poly, lb[e].xy(), lb[(e + 1) % 3].xy(), &mut tmp);
+                    std::mem::swap(&mut poly, &mut tmp);
+                    if poly.len() < 3 {
+                        break;
+                    }
+                }
+                if poly.len() < 3 {
+                    continue;
+                }
+                let pb = Plane::of(lb);
+                let d = |p: P2| pb.at(p) - pa.at(p);
+                for k in 1..poly.len() - 1 {
+                    let (p, q, s) = (poly[0], poly[k], poly[k + 1]);
+                    let area = q.sub(p).cross(s.sub(p)).abs() * 0.5;
+                    let (f, c) = prism_split(area, d(p), d(q), d(s));
+                    r.fill += f;
+                    r.cut += c;
+                    r.area += area;
+                }
+            }
         }
         r.net = r.fill - r.cut;
         r
@@ -588,6 +676,169 @@ impl Surface {
             tin: Tin::default(),
         }
     }
+}
+
+/// Plano de un triángulo, evaluado respecto a su primer vértice.
+#[derive(Clone, Copy)]
+struct Plane {
+    o: P3,
+    gx: f64,
+    gy: f64,
+}
+impl Plane {
+    fn of(t: [P3; 3]) -> Plane {
+        let n = t[1].sub(t[0]).cross(t[2].sub(t[0]));
+        if n.z.abs() < 1e-15 {
+            return Plane { o: t[0], gx: 0.0, gy: 0.0 };
+        }
+        Plane { o: t[0], gx: -n.x / n.z, gy: -n.y / n.z }
+    }
+    fn at(&self, p: P2) -> f64 {
+        self.o.z + self.gx * (p.x - self.o.x) + self.gy * (p.y - self.o.y)
+    }
+}
+
+fn ccw(t: [P3; 3]) -> [P3; 3] {
+    if t[1].xy().sub(t[0].xy()).cross(t[2].xy().sub(t[0].xy())) < 0.0 {
+        [t[0], t[2], t[1]]
+    } else {
+        t
+    }
+}
+
+/// Recorta un polígono convexo por el semiplano a la izquierda de a→b.
+fn clip_half(poly: &[P2], a: P2, b: P2, out: &mut Vec<P2>) {
+    out.clear();
+    let d = b.sub(a);
+    let side = |p: P2| d.cross(p.sub(a));
+    for i in 0..poly.len() {
+        let (p, q) = (poly[i], poly[(i + 1) % poly.len()]);
+        let (sp, sq) = (side(p), side(q));
+        if sp >= 0.0 {
+            out.push(p);
+        }
+        if (sp > 0.0 && sq < 0.0) || (sp < 0.0 && sq > 0.0) {
+            out.push(p.lerp(q, sp / (sp - sq)));
+        }
+    }
+}
+
+/// Parte del segmento a–b (parámetros 0..1) que cae dentro del triángulo.
+fn clip_segment(a: P2, b: P2, t: [P2; 3]) -> Option<(f64, f64)> {
+    let t = if t[1].sub(t[0]).cross(t[2].sub(t[0])) < 0.0 { [t[0], t[2], t[1]] } else { t };
+    let (mut t0, mut t1) = (0.0f64, 1.0f64);
+    for e in 0..3 {
+        let d = t[(e + 1) % 3].sub(t[e]);
+        let tol = -1e-9 * d.len();
+        let (sa, sb) = (d.cross(a.sub(t[e])), d.cross(b.sub(t[e])));
+        if sa < tol && sb < tol {
+            return None;
+        }
+        if sa < tol || sb < tol {
+            let k = sa / (sa - sb);
+            if sa < sb {
+                t0 = t0.max(k);
+            } else {
+                t1 = t1.min(k);
+            }
+        }
+    }
+    (t1 > t0).then_some((t0, t1))
+}
+
+fn extract(cdt: &ConstrainedDelaunayTriangulation<V>) -> Tin {
+    let mut vertices = Vec::with_capacity(cdt.num_vertices());
+    let mut map = vec![0u32; cdt.num_vertices()];
+    for v in cdt.vertices() {
+        map[v.fix().index()] = vertices.len() as u32;
+        let d = v.data();
+        vertices.push(P3::new(d.p.x, d.p.y, d.z));
+    }
+    let triangles = cdt.inner_faces().map(|f| f.vertices().map(|v| map[v.fix().index()])).collect();
+    Tin { vertices, triangles, index: None }
+}
+
+/// Recorta la TIN por el contorno. Fija las aristas de los triángulos que el contorno cruza, inserta el
+/// contorno con cotas tomadas de la propia superficie y descarta lo que queda fuera: el borde sigue
+/// exactamente la línea dibujada y el interior no cambia.
+fn clip_to_boundary(mut cdt: ConstrainedDelaunayTriangulation<V>, tin: Tin, bd: &[P2], split: bool) -> Tin {
+    let mut seen = vec![0u32; tin.triangles.len()];
+    let mut cand = Vec::new();
+    let mut runs: Vec<Vec<P3>> = Vec::new();
+    let mut fixed: Vec<[P3; 3]> = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    for i in 0..bd.len() {
+        let (a, b) = (bd[i], bd[(i + 1) % bd.len()]);
+        let len = a.dist(b);
+        if len < 1e-9 {
+            continue;
+        }
+        for run in tin.cut(a, b) {
+            runs.push(run.iter().map(|(s, z)| a.lerp(b, s / len).with_z(*z)).collect());
+        }
+        tin.candidates(&BBox::from_points([a, b]), &mut seen, i as u32 + 1, &mut cand);
+        for &t in &cand {
+            let tr = tin.tri(t as usize);
+            if !done.contains(&t) && clip_segment(a, b, [tr[0].xy(), tr[1].xy(), tr[2].xy()]).is_some() {
+                done.insert(t);
+                fixed.push(tr);
+            }
+        }
+    }
+    for tr in fixed {
+        let h: Vec<_> = tr.iter().filter_map(|p| cdt.insert(V { p: Point2::new(p.x, p.y), z: p.z }).ok()).collect();
+        for e in 0..h.len() {
+            let (u, v) = (h[e], h[(e + 1) % h.len()]);
+            if u != v && cdt.can_add_constraint(u, v) {
+                cdt.add_constraint(u, v);
+            }
+        }
+    }
+    for run in runs {
+        let h: Vec<_> = run.iter().filter_map(|p| cdt.insert(V { p: Point2::new(p.x, p.y), z: p.z }).ok().map(|h| (h, *p))).collect();
+        for w in h.windows(2) {
+            if w[0].0 != w[1].0 {
+                let (a, b) = (w[0].1, w[1].1);
+                if !split {
+                    if cdt.can_add_constraint(w[0].0, w[1].0) {
+                        cdt.add_constraint(w[0].0, w[1].0);
+                    }
+                    continue;
+                }
+                cdt.add_constraint_and_split(w[0].0, w[1].0, move |q: Point2<f64>| {
+                    let l = (b.x - a.x).hypot(b.y - a.y).max(1e-12);
+                    V { p: q, z: a.z + (b.z - a.z) * ((q.x - a.x).hypot(q.y - a.y) / l).clamp(0.0, 1.0) }
+                });
+            }
+        }
+    }
+    let mut out = extract(&cdt);
+    let keep: Vec<[u32; 3]> = (0..out.triangles.len())
+        .filter(|i| {
+            let t = out.tri(*i);
+            let c = P2::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
+            point_in_polygon(c, bd) && tin.find_triangle(c).is_some()
+        })
+        .map(|i| out.triangles[i])
+        .collect();
+    // descartar los vértices que quedaron sin uso
+    let mut map = vec![u32::MAX; out.vertices.len()];
+    let mut vs = Vec::new();
+    out.triangles = keep
+        .iter()
+        .map(|t| {
+            t.map(|i| {
+                if map[i as usize] == u32::MAX {
+                    map[i as usize] = vs.len() as u32;
+                    vs.push(out.vertices[i as usize]);
+                }
+                map[i as usize]
+            })
+        })
+        .collect();
+    out.vertices = vs;
+    out.rebuild_index();
+    out
 }
 
 pub fn tri_area2d(t: [P3; 3]) -> f64 {

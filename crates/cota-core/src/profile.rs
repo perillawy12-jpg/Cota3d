@@ -13,7 +13,13 @@ pub struct Pvi {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProfileKind {
     /// Terreno muestreado de una superficie.
-    Surface { surface_id: u64, samples: Vec<(f64, f64)> },
+    Surface {
+        surface_id: u64,
+        samples: Vec<(f64, f64)>,
+        /// Tramos (abscisa inicial, final) donde el eje pasa por fuera de la superficie.
+        #[serde(default)]
+        gaps: Vec<(f64, f64)>,
+    },
     /// Rasante de diseño.
     Layout { pvis: Vec<Pvi> },
 }
@@ -58,22 +64,32 @@ impl Profile {
                 let v: Vec<_> = samples.iter().map(|s| s.0).collect();
                 Some((*v.first()?, *v.last()?))
             }
-            ProfileKind::Layout { pvis } => Some((pvis.first()?.station, pvis.last()?.station)),
+            ProfileKind::Layout { pvis } => {
+                let lo = pvis.iter().map(|p| p.station).fold(f64::INFINITY, f64::min);
+                let hi = pvis.iter().map(|p| p.station).fold(f64::NEG_INFINITY, f64::max);
+                (!pvis.is_empty()).then_some((lo, hi))
+            }
         }
     }
 
     pub fn elevation_at(&self, st: f64) -> Option<f64> {
         match &self.kind {
-            ProfileKind::Surface { samples, .. } => interp_xy(samples, st),
+            ProfileKind::Surface { samples, gaps, .. } => {
+                if gaps.iter().any(|g| st > g.0 + 1e-6 && st < g.1 - 1e-6) {
+                    return None;
+                }
+                interp_xy(samples, st)
+            }
             ProfileKind::Layout { pvis } => layout_elevation(pvis, st),
         }
     }
 
     pub fn grade_at(&self, st: f64) -> Option<f64> {
         let h = 0.01;
-        let a = self.elevation_at(st - h).or_else(|| self.elevation_at(st))?;
-        let b = self.elevation_at(st + h).or_else(|| self.elevation_at(st))?;
-        Some((b - a) / (2.0 * h))
+        // en los extremos la diferencia es de un solo lado: se divide por la distancia que de verdad hay
+        let (s0, a) = self.elevation_at(st - h).map(|z| (st - h, z)).or_else(|| self.elevation_at(st).map(|z| (st, z)))?;
+        let (s1, b) = self.elevation_at(st + h).map(|z| (st + h, z)).or_else(|| self.elevation_at(st).map(|z| (st, z)))?;
+        (s1 > s0).then(|| (b - a) / (s1 - s0))
     }
 
     /// Polilínea (abscisa, cota) para dibujo.
@@ -84,6 +100,7 @@ impl Profile {
                 let Some((s0, s1)) = self.station_range() else { return vec![] };
                 let mut out = Vec::new();
                 let mut sts: Vec<f64> = Vec::new();
+                let step = step.max(1e-3).max((s1 - s0) / 50_000.0);
                 let mut s = s0;
                 while s < s1 {
                     sts.push(s);
@@ -110,6 +127,7 @@ impl Profile {
 
     pub fn pvi_table(&self) -> Vec<PviRow> {
         let ProfileKind::Layout { pvis } = &self.kind else { return vec![] };
+        let pvis = &*in_order(pvis);
         let n = pvis.len();
         let mut rows = Vec::new();
         for i in 0..n {
@@ -201,7 +219,18 @@ fn grade(a: &Pvi, b: &Pvi) -> f64 {
     }
 }
 
+/// Los PVI ordenados por abscisa (un archivo o una edición pueden traerlos en desorden).
+fn in_order(pvis: &[Pvi]) -> std::borrow::Cow<'_, [Pvi]> {
+    if pvis.windows(2).all(|w| w[0].station <= w[1].station) {
+        return std::borrow::Cow::Borrowed(pvis);
+    }
+    let mut v = pvis.to_vec();
+    v.sort_by(|a, b| a.station.total_cmp(&b.station));
+    std::borrow::Cow::Owned(v)
+}
+
 pub fn layout_elevation(pvis: &[Pvi], st: f64) -> Option<f64> {
+    let pvis = &*in_order(pvis);
     let n = pvis.len();
     if n == 0 {
         return None;
@@ -241,6 +270,7 @@ pub fn layout_elevation(pvis: &[Pvi], st: f64) -> Option<f64> {
 pub fn auto_layout(ground: &[(f64, f64)], spacing: f64, curve_len: f64) -> Vec<Pvi> {
     let Some(&(s0, _)) = ground.first() else { return vec![] };
     let Some(&(s1, _)) = ground.last() else { return vec![] };
+    let spacing = spacing.max(1.0);
     let mut pvis = Vec::new();
     let mut s = s0;
     while s < s1 - spacing * 0.5 {
@@ -251,9 +281,10 @@ pub fn auto_layout(ground: &[(f64, f64)], spacing: f64, curve_len: f64) -> Vec<P
     pvis.iter()
         .enumerate()
         .map(|(i, &st)| {
-            // promedio del terreno en una ventana para suavizar
+            // promedio del terreno en una ventana para suavizar, a pasos iguales (las muestras del
+            // terreno caen en los cruces de la TIN y no están repartidas de manera uniforme)
             let w = spacing * 0.5;
-            let vals: Vec<f64> = ground.iter().filter(|g| (g.0 - st).abs() <= w).map(|g| g.1).collect();
+            let vals: Vec<f64> = (-10..=10).filter_map(|k| interp_xy(ground, st + w * k as f64 / 10.0)).collect();
             let z = if vals.is_empty() { interp_xy(ground, st).unwrap_or(0.0) } else { vals.iter().sum::<f64>() / vals.len() as f64 };
             let last = i == 0 || i == pvis.len() - 1;
             Pvi { station: st, elevation: (z * 100.0).round() / 100.0, curve_length: if last { 0.0 } else { curve_len.min(spacing * 0.9) } }

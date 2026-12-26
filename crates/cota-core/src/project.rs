@@ -1,6 +1,7 @@
 //! Documento del proyecto: todos los objetos, operaciones, renderizado a primitivas, planos y archivos.
 use crate::alignment::Alignment;
-use crate::cad::{aci_rgb, default_layers, entity_prims, Align, Entity, Geometry, Layer, ObjRef, Prim, PrimKind, Rgb};
+use crate::labels::{fill, Val};
+use crate::cad::{aci_rgb, default_layers, Align, Entity, Geometry, Layer, ObjRef, Prim, PrimKind, Rgb};
 use crate::corridor::{Assembly, Corridor};
 use crate::geom::{station_text, BBox, P2, P3};
 use crate::pdf::{write_pdf, Page};
@@ -8,6 +9,7 @@ use crate::pipes::{PipeNetwork, PressureNetwork};
 use crate::points::{CogoPoint, PointGroup};
 use crate::profile::{auto_layout, Profile, ProfileKind, Pvi};
 use crate::sections::SampleLineGroup;
+use crate::shared::Shared;
 use crate::surface::{ramp, tri_slope, AnalysisMode, Surface, Tin};
 use serde::{Deserialize, Serialize};
 
@@ -38,10 +40,16 @@ impl Default for Settings {
     }
 }
 
+thread_local! {
+    /// Escala con la que se está dibujando una ventana (ver `Project::render_at`).
+    static VIEW_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
 impl Settings {
     /// Altura de texto en unidades de modelo (m).
     pub fn th(&self) -> f64 {
-        self.text_height_mm * self.annotation_scale / 1000.0
+        let v = VIEW_SCALE.with(|c| c.get());
+        self.text_height_mm * if v > 0.0 { v } else { self.annotation_scale } / 1000.0
     }
 }
 
@@ -164,20 +172,38 @@ pub struct Project {
     pub settings: Settings,
     pub layers: Vec<Layer>,
     pub current_layer: String,
-    pub entities: Vec<Entity>,
-    pub points: Vec<CogoPoint>,
+    pub entities: Shared<Entity>,
+    pub points: Shared<CogoPoint>,
     pub point_groups: Vec<PointGroup>,
-    pub surfaces: Vec<Surface>,
+    pub surfaces: Shared<Surface>,
     pub alignments: Vec<Alignment>,
     pub profiles: Vec<Profile>,
     pub profile_views: Vec<ProfileView>,
     pub assemblies: Vec<Assembly>,
-    pub corridors: Vec<Corridor>,
-    pub sample_groups: Vec<SampleLineGroup>,
+    pub corridors: Shared<Corridor>,
+    pub sample_groups: Shared<SampleLineGroup>,
     pub section_views: Vec<SectionViewGroup>,
     pub pipe_networks: Vec<PipeNetwork>,
     pub pressure_networks: Vec<PressureNetwork>,
-    pub layouts: Vec<Layout>,
+    pub layouts: Shared<Layout>,
+    #[serde(default)]
+    pub blocks: Vec<std::sync::Arc<crate::cad::BlockDef>>,
+    #[serde(default)]
+    pub xrefs: Vec<crate::blocks::Xref>,
+    #[serde(default)]
+    pub clouds: Vec<crate::cloud::Cloud>,
+    #[serde(default)]
+    pub junctions: Vec<crate::junction::Junction>,
+    #[serde(default)]
+    pub styles: crate::labels::Styles,
+    #[serde(default)]
+    pub tags: Vec<crate::labels::Tag>,
+    /// Mapa de fondo encendido.
+    #[serde(default)]
+    pub basemap: Option<crate::crs::Basemap>,
+    /// Ubicación de un dibujo en coordenadas locales.
+    #[serde(default)]
+    pub geo: Option<crate::crs::Local>,
     pub next_id: u64,
 }
 
@@ -195,20 +221,28 @@ impl Project {
             settings: Settings::default(),
             layers: default_layers(),
             current_layer: "0".into(),
-            entities: vec![],
-            points: vec![],
+            entities: Default::default(),
+            points: Default::default(),
             point_groups: vec![],
-            surfaces: vec![],
+            surfaces: Default::default(),
             alignments: vec![],
             profiles: vec![],
             profile_views: vec![],
             assemblies: vec![],
-            corridors: vec![],
-            sample_groups: vec![],
+            corridors: Default::default(),
+            sample_groups: Default::default(),
             section_views: vec![],
             pipe_networks: vec![],
             pressure_networks: vec![],
-            layouts: vec![],
+            layouts: Default::default(),
+            blocks: vec![],
+            xrefs: vec![],
+            clouds: vec![],
+            junctions: vec![],
+            styles: Default::default(),
+            tags: vec![],
+            basemap: None,
+            geo: None,
             next_id: 1,
         };
         let id = p.new_id();
@@ -228,14 +262,92 @@ impl Project {
 
     // ---------------- archivos ----------------
     pub fn to_json(&self) -> String {
+        // JSON no tiene NaN ni infinito: se escribirían como `null` y el archivo no volvería a abrir
+        if self.entities.iter().any(|e| !e.geom.is_finite()) || self.points.iter().any(|p| !p.is_finite()) {
+            let mut c = self.clone();
+            c.drop_invalid();
+            return serde_json::to_string(&c).unwrap_or_default();
+        }
         serde_json::to_string(self).unwrap_or_default()
     }
+
+    /// Quita entidades y puntos con coordenadas no finitas; devuelve cuántos eran.
+    pub fn drop_invalid(&mut self) -> usize {
+        let n = self.entities.len() + self.points.len();
+        self.entities.retain(|e| e.geom.is_finite());
+        self.points.retain(|p| p.is_finite());
+        n - self.entities.len() - self.points.len()
+    }
+
     pub fn from_json(s: &str) -> Result<Project, String> {
-        let mut p: Project = serde_json::from_str(s).map_err(|e| format!("Archivo de proyecto inválido: {e}"))?;
+        Self::from_json_report(s).map(|x| x.0)
+    }
+
+    /// Abre un proyecto. Si alguna parte está dañada, recupera todo lo demás y devuelve los avisos.
+    pub fn from_json_report(s: &str) -> Result<(Project, Vec<String>), String> {
+        let s = s.trim_start_matches('\u{feff}');
+        let mut warns = Vec::new();
+        let mut p: Project = match serde_json::from_str(s) {
+            Ok(p) => p,
+            Err(first) => {
+                let v: serde_json::Value = serde_json::from_str(s).map_err(|e| format!("El archivo está incompleto o dañado: {e}"))?;
+                let serde_json::Value::Object(src) = v else { return Err("El archivo no es un proyecto de Cota 3D".into()) };
+                if !src.contains_key("layers") || !src.contains_key("entities") {
+                    return Err(format!("El archivo no es un proyecto de Cota 3D ({first})"));
+                }
+                // se parte de un proyecto vacío y se acepta campo por campo, elemento por elemento
+                let mut acc = serde_json::to_value(Project::new("Recuperado")).map_err(|e| e.to_string())?;
+                let ok = |acc: &serde_json::Value| serde_json::from_value::<Project>(acc.clone()).is_ok();
+                for (k, val) in src {
+                    let prev = acc.get(&k).cloned();
+                    acc[&k] = val.clone();
+                    if ok(&acc) {
+                        continue;
+                    }
+                    match val {
+                        serde_json::Value::Array(items) => {
+                            let total = items.len();
+                            acc[&k] = serde_json::Value::Array(recover_items(&acc, &k, items));
+                            let left = acc[&k].as_array().map(|a| a.len()).unwrap_or(0);
+                            warns.push(format!("{}: se recuperaron {} de {} elementos", k, left, total));
+                        }
+                        _ => {
+                            acc[&k] = prev.unwrap_or(serde_json::Value::Null);
+                            warns.push(format!("«{}» estaba dañado y quedó con el valor inicial", k));
+                        }
+                    }
+                }
+                serde_json::from_value(acc).map_err(|e| format!("No se pudo recuperar el proyecto: {e}"))?
+            }
+        };
+        let bad = p.drop_invalid();
+        if bad > 0 {
+            warns.push(format!("Se quitaron {} objetos con coordenadas no válidas", bad));
+        }
         for sf in &mut p.surfaces {
+            // un triángulo que apunta a un vértice inexistente haría caer el programa
+            let n = sf.tin.vertices.len() as u32;
+            sf.tin.triangles.retain(|t| t.iter().all(|i| *i < n));
             sf.tin.rebuild_index();
         }
-        Ok(p)
+        p.relink_blocks();
+        p.next_id = p.next_id.max(p.max_id() + 1);
+        Ok((p, warns))
+    }
+
+    fn max_id(&self) -> u64 {
+        let mut m = 0;
+        self.entities.iter().for_each(|e| m = m.max(e.id));
+        self.point_groups.iter().for_each(|e| m = m.max(e.id));
+        self.surfaces.iter().for_each(|e| m = m.max(e.id));
+        self.alignments.iter().for_each(|e| m = m.max(e.id));
+        self.profiles.iter().for_each(|e| m = m.max(e.id));
+        self.layouts.iter().for_each(|e| m = m.max(e.id));
+        self.xrefs.iter().for_each(|e| m = m.max(e.id));
+        self.clouds.iter().for_each(|e| m = m.max(e.id));
+        self.junctions.iter().for_each(|e| m = m.max(e.id));
+        self.tags.iter().for_each(|e| m = m.max(e.id));
+        m
     }
 
     // ---------------- capas ----------------
@@ -258,7 +370,7 @@ impl Project {
     pub fn add_entity(&mut self, geom: Geometry) -> u64 {
         let id = self.new_id();
         let layer = self.current_layer.clone();
-        self.entities.push(Entity { id, layer, color: None, geom });
+        self.entities.push(Entity { id, layer, color: None, geom, z: 0.0, thick: 0.0 });
         id
     }
 
@@ -268,7 +380,7 @@ impl Project {
         self.points.sort_by_key(|p| p.number);
     }
     pub fn next_point_number(&self) -> u32 {
-        self.points.iter().map(|p| p.number).max().unwrap_or(0) + 1
+        crate::points::next_free_number(&self.points.iter().map(|p| p.number).collect())
     }
     pub fn group_points(&self, gid: u64) -> Vec<P3> {
         self.point_groups.iter().find(|g| g.id == gid).map(|g| g.select(&self.points).into_iter().map(|p| p.p3()).collect()).unwrap_or_default()
@@ -310,6 +422,20 @@ impl Project {
         for pid in pids {
             self.resample_surface_profile(pid);
         }
+        let cids: Vec<u64> = self.corridors.iter().filter(|c| c.target_surface_id == Some(sid)).map(|c| c.id).collect();
+        for c in &cids {
+            self.refresh_corridor(*c);
+        }
+        let gids: Vec<u64> = self.sample_groups.iter().filter(|g| g.ground_surface_id == Some(sid) || g.corridor_id.map(|c| cids.contains(&c)).unwrap_or(false)).map(|g| g.id).collect();
+        for g in gids {
+            self.rebuild_sample_group(g);
+        }
+        for n in self.pipe_networks.iter().filter(|n| n.surface_id == Some(sid)).map(|n| n.id).collect::<Vec<_>>() {
+            self.refresh_network(n);
+        }
+        for n in self.pressure_networks.iter().filter(|n| n.surface_id == Some(sid)).map(|n| n.id).collect::<Vec<_>>() {
+            self.refresh_pressure(n);
+        }
     }
 
     // ---------------- alineamientos y perfiles ----------------
@@ -327,7 +453,7 @@ impl Project {
     pub fn create_surface_profile(&mut self, alignment_id: u64, surface_id: u64) -> Option<u64> {
         let sname = self.surface(surface_id)?.name.clone();
         let id = self.new_id();
-        self.profiles.push(Profile { id, name: format!("Terreno - {}", sname), alignment_id, kind: ProfileKind::Surface { surface_id, samples: vec![] }, color: 3 });
+        self.profiles.push(Profile { id, name: format!("Terreno - {}", sname), alignment_id, kind: ProfileKind::Surface { surface_id, samples: vec![], gaps: vec![] }, color: 3 });
         self.resample_surface_profile(id);
         Some(id)
     }
@@ -338,27 +464,66 @@ impl Project {
             _ => return,
         };
         let (Some(al), Some(sf)) = (self.alignment(aid), self.surface(sid)) else { return };
-        let len = al.length();
-        let step = (len / 400.0).clamp(1.0, 10.0);
-        let mut samples = Vec::new();
-        let mut st = al.start_station;
-        let end = al.end_station();
-        let mut sts = Vec::new();
-        while st < end {
-            sts.push(st);
-            st += step;
-        }
-        sts.push(end);
-        for s in sts {
-            if let Some((p, _)) = al.point_at(s, 0.0) {
-                if let Some(z) = sf.tin.elevation_at(p) {
-                    samples.push((s, z));
+        // corte exacto de la superficie a lo largo del eje (las curvas, en cuerdas de 1 m)
+        let mut samples: Vec<(f64, f64)> = Vec::new();
+        let mut gaps = Vec::new();
+        for el in al.elements() {
+            let n = match el {
+                crate::alignment::Element::Line { .. } => 1,
+                _ => (el.len().ceil() as usize).clamp(2, 5000),
+            };
+            for k in 0..n {
+                let (s0, s1) = (el.len() * k as f64 / n as f64, el.len() * (k + 1) as f64 / n as f64);
+                let (a, b) = (el.eval(s0).0, el.eval(s1).0);
+                let chord = a.dist(b).max(1e-12);
+                for run in sf.tin.cut(a, b) {
+                    for (i, (d, z)) in run.into_iter().enumerate() {
+                        let st = el.sta() + s0 + d / chord * (s1 - s0);
+                        match samples.last() {
+                            Some(l) if st <= l.0 + 1e-6 => continue,
+                            Some(l) if i == 0 && st > l.0 + 1e-3 => gaps.push((l.0, st)),
+                            _ => {}
+                        }
+                        samples.push((st, z));
+                    }
                 }
             }
         }
-        if let ProfileKind::Surface { samples: sm, .. } = &mut self.profiles[pi].kind {
+        if let ProfileKind::Surface { samples: sm, gaps: gp, .. } = &mut self.profiles[pi].kind {
             *sm = samples;
+            *gp = gaps;
         }
+    }
+    /// Tras cambiar un eje: vuelve a muestrear sus perfiles de terreno y recalcula las obras lineales, las
+    /// superficies de rasante y las secciones que dependen de él.
+    pub fn refresh_alignment(&mut self, aid: u64) -> Vec<String> {
+        let pids: Vec<u64> = self.profiles.iter().filter(|p| p.alignment_id == aid).map(|p| p.id).collect();
+        for p in pids {
+            self.resample_surface_profile(p);
+        }
+        let mut msgs = Vec::new();
+        for c in self.corridors.iter().filter(|c| c.alignment_id == aid).map(|c| c.id).collect::<Vec<_>>() {
+            msgs.extend(self.refresh_corridor(c));
+        }
+        for g in self.sample_groups.iter().filter(|g| g.alignment_id == aid).map(|g| g.id).collect::<Vec<_>>() {
+            self.rebuild_sample_group(g);
+        }
+        msgs.extend(self.refresh_junctions(Some(aid)));
+        msgs
+    }
+    /// Recalcula una obra lineal y, si ya existía, su superficie de rasante.
+    fn refresh_corridor(&mut self, cid: u64) -> Vec<String> {
+        let m = self.rebuild_corridor(cid);
+        let name = self.corridors.iter().find(|c| c.id == cid).map(|c| format!("Rasante - {}", c.name)).unwrap_or_default();
+        if self.surfaces.iter().any(|s| s.name == name) {
+            self.corridor_surface(cid);
+        }
+        m
+    }
+    /// Tras mover, editar o borrar puntos: recalcula las superficies que los usan y lo que depende de ellas.
+    pub fn refresh_points(&mut self) -> Vec<String> {
+        let ids: Vec<u64> = self.surfaces.iter().filter(|s| !s.definition.point_group_ids.is_empty()).map(|s| s.id).collect();
+        ids.into_iter().flat_map(|i| self.rebuild_surface(i)).collect()
     }
     pub fn create_layout_profile(&mut self, alignment_id: u64, name: &str, pvis: Vec<Pvi>) -> u64 {
         let id = self.new_id();
@@ -435,6 +600,7 @@ impl Project {
             frequency,
             sections: vec![],
             warnings: vec![],
+            superelevation: None,
         });
         self.rebuild_corridor(id);
         Some(id)
@@ -446,7 +612,12 @@ impl Project {
             return vec!["Faltan el alineamiento, la rasante o el ensamblaje del corredor".into()];
         };
         let tin = c.target_surface_id.and_then(|s| self.surface(s)).map(|s| s.tin.clone());
+        if let Some(se) = &mut self.corridors[ci].superelevation {
+            se.sync(&al);
+        }
         self.corridors[ci].rebuild(&al, &pr, &asm, tin.as_ref());
+        let extra = self.corridors[ci].superelevation.as_ref().map(|se| se.check(&al)).unwrap_or_default();
+        self.corridors[ci].warnings.extend(extra);
         self.corridors[ci].warnings.clone()
     }
     /// Crea (o actualiza) la superficie de rasante terminada del corredor.
@@ -507,6 +678,7 @@ impl Project {
         for g in gids {
             self.rebuild_sample_group(g);
         }
+        msgs.extend(self.refresh_junctions(None));
         msgs
     }
 
@@ -544,6 +716,9 @@ impl Project {
                         v.push(format!("corredor «{}»", c.name));
                     }
                 }
+                v.extend(self.sample_groups.iter().filter(|g| g.ground_surface_id == Some(id)).map(|g| format!("secciones «{}»", g.name)));
+                v.extend(self.pipe_networks.iter().filter(|n| n.surface_id == Some(id)).map(|n| format!("red «{}»", n.name)));
+                v.extend(self.pressure_networks.iter().filter(|n| n.surface_id == Some(id)).map(|n| format!("red a presión «{}»", n.name)));
             }
             ObjRef::Alignment(id) => {
                 for p in &self.profiles {
@@ -556,6 +731,12 @@ impl Project {
                         v.push(format!("corredor «{}»", c.name));
                     }
                 }
+                v.extend(self.sample_groups.iter().filter(|g| g.alignment_id == id).map(|g| format!("secciones «{}»", g.name)));
+                v.extend(self.profile_views.iter().filter(|g| g.alignment_id == id).map(|g| format!("vista «{}»", g.name)));
+                v.extend(self.junctions.iter().filter(|j| match &j.kind {
+                    crate::junction::Kind::Cross { a, b, .. } => *a == id || *b == id,
+                    crate::junction::Kind::Round { legs, .. } => legs.contains(&id),
+                }).map(|j| format!("«{}»", j.name)));
             }
             _ => {}
         }
@@ -570,7 +751,13 @@ impl Project {
         match r {
             ObjRef::Entity(id) => self.entities.retain(|e| e.id != id),
             ObjRef::Point(n) => self.points.retain(|p| p.number != n),
-            ObjRef::Surface(id) => self.surfaces.retain(|s| s.id != id),
+            ObjRef::Tag(id) => self.tags.retain(|t| t.id != id),
+            ObjRef::Surface(id) => {
+                self.surfaces.retain(|s| s.id != id);
+                if let Some(j) = self.junctions.iter().find(|j| j.surface == id).map(|j| j.id) {
+                    self.delete_junction(j);
+                }
+            }
             ObjRef::Alignment(id) => {
                 self.alignments.retain(|a| a.id != id);
                 self.profile_views.retain(|v| v.alignment_id != id);
@@ -646,13 +833,29 @@ impl Project {
                 out.extend(self.render_section_views(v));
             }
         }
-        for e in &self.entities {
-            if let Some(l) = self.layer(&e.layer) {
-                if !l.visible() {
-                    continue;
+        let look = self.layer_lookup();
+        // las referencias van debajo y atenuadas, como en AutoCAD
+        for x in self.xrefs.iter().filter(|x| x.visible) {
+            let look = |n: &str| look(&format!("{}|{n}", x.name));
+            for e in x.data.iter().flat_map(|d| &d.entities) {
+                let k = out.len();
+                out.extend(crate::cad::entity_prims_with(&e.affine(&x.place), &look));
+                for p in &mut out[k..] {
+                    p.owner = None;
+                    p.color = p.color.map(|c| (c as u16 * 5 / 8 + 24) as u8);
+                    p.layer = format!("{}|{}", x.name, p.layer);
                 }
             }
-            out.extend(entity_prims(e, self.layer_color(&e.layer)));
+        }
+        for e in self.entities.iter().filter(|e| look(&e.layer).is_some()) {
+            out.extend(crate::cad::entity_prims_with(e, &look));
+        }
+        out.extend(self.render_tags());
+        // las fotos van siempre al fondo: dibujadas en su orden tapaban ejes, curvas y redes
+        if out.iter().any(|p| matches!(p.kind, PrimKind::Image { .. })) {
+            let (mut img, rest): (Vec<Prim>, Vec<Prim>) = out.into_iter().partition(|p| matches!(p.kind, PrimKind::Image { .. }));
+            img.extend(rest);
+            return img;
         }
         out
     }
@@ -674,6 +877,20 @@ impl Project {
             out.push(Prim { kind: PrimKind::Marker { p: p.xy() }, color: col, width: 1.0, layer: "C-TOPO-PUNTOS".into(), owner: o, z: Some(p.elevation) });
             if self.settings.label_points {
                 let base = p.xy().add(P2::new(th * 0.6, th * 0.3));
+                if self.styles.custom(0) {
+                    let l = fill(self.styles.get(0), &|f| match f {
+                        "numero" => Some(Val::Text(p.number.to_string())),
+                        "cota" => Some(Val::Num(p.elevation, 2)),
+                        "descripcion" => Some(Val::Text(p.desc.clone())),
+                        "norte" => Some(Val::Num(p.northing, 3)),
+                        "este" => Some(Val::Num(p.easting, 3)),
+                        _ => None,
+                    });
+                    for (i, t) in l.into_iter().enumerate() {
+                        out.push(Prim::text(base.add(P2::new(0.0, -th * 1.3 * i as f64)), th, 0.0, t, col, Align::Left, "C-TOPO-PUNTOS", o));
+                    }
+                    continue;
+                }
                 out.push(Prim::text(base, th, 0.0, p.number.to_string(), col, Align::Left, "C-TOPO-PUNTOS", o));
                 let mut dy = 0.0;
                 if self.settings.point_label_elev {
@@ -748,6 +965,8 @@ impl Project {
         }
         if s.style.show_contours {
             let th = self.settings.th() * 0.8;
+            // 0.5 m × 5 → mayores cada 2.5 m: la etiqueta necesita un decimal
+            let cdec = crate::geom::decimals_for(s.style.minor_interval * s.style.major_every.max(1) as f64);
             let major_col = aci_rgb(self.layer_color("C-TOPO-MAYOR"));
             let minor_col = aci_rgb(self.layer_color("C-TOPO-MENOR"));
             for c in tin.contours(s.style.minor_interval, s.style.major_every) {
@@ -772,7 +991,7 @@ impl Project {
                                 ang += std::f64::consts::PI;
                             }
                             let off = P2::new(-ang.sin(), ang.cos()).scale(-th / 2.0);
-                            out.push(Prim::text(p.add(off), th, ang, format!("{:.0}", c.elevation), col, Align::Center, layer, o));
+                            out.push(Prim::text(p.add(off), th, ang, format!("{:.*}", cdec, c.elevation), col, Align::Center, layer, o));
                             next += spacing;
                             k += 1;
                         }
@@ -791,11 +1010,15 @@ impl Project {
         let th = self.settings.th();
         let mut out = vec![Prim::poly(a.polyline(1.0), col, &a.layer, o).width(2.0)];
         let end = a.end_station();
-        let mut st = (a.start_station / a.label_minor).ceil() * a.label_minor;
+        // un intervalo nulo o diminuto (archivo o edición) no puede congelar el dibujo
+        let pos = |v: f64, d: f64| if v.is_finite() && v >= 0.1 { v } else { d };
+        let minor = pos(a.label_minor, 20.0).max((end - a.start_station) / 20_000.0);
+        let major_iv = pos(a.label_major, 100.0);
+        let mut st = (a.start_station / minor).ceil() * minor;
         while st <= end + 1e-6 {
             if let Some((p, az)) = a.point_at(st, 0.0) {
                 let right = P2::new(az.cos(), -az.sin());
-                let major = ((st / a.label_major).round() * a.label_major - st).abs() < 1e-6;
+                let major = ((st / major_iv).round() * major_iv - st).abs() < 1e-6;
                 let tick = if major { th * 1.2 } else { th * 0.6 };
                 out.push(Prim::line(p.sub(right.scale(tick)), p.add(right.scale(tick)), col, &a.layer, o));
                 if major {
@@ -804,10 +1027,15 @@ impl Project {
                     out.push(Prim::text(base, th, ang, station_text(st), col, Align::Left, &a.layer, o));
                 }
             }
-            st += a.label_minor;
+            st += minor;
         }
         for r in a.curve_table() {
-            for (s, lbl) in [(r.sta_pc, "PC"), (r.sta_pt, "PT")] {
+            let marks = if r.spiral_in + r.spiral_out > 0.0 {
+                vec![(r.sta_te, "TE"), (r.sta_pc, "EC"), (r.sta_pt, "CE"), (r.sta_et, "ET")]
+            } else {
+                vec![(r.sta_pc, "PC"), (r.sta_pt, "PT")]
+            };
+            for (s, lbl) in marks {
                 if let Some((p, az)) = a.point_at(s, 0.0) {
                     let left = P2::new(-az.cos(), az.sin());
                     out.push(Prim::line(p, p.add(left.scale(th * 1.5)), col, &a.layer, o));
@@ -863,7 +1091,17 @@ impl Project {
                 ang += std::f64::consts::PI;
             }
             let up = P2::new(-ang.sin(), ang.cos());
-            out.push(Prim::text(mid.add(up.scale(th * 0.6)), th, ang, format!("{} Ø{:.0} L={:.1} S={:.2}%", p.name, p.diameter * 1000.0, r.length, r.slope * 100.0), c, Align::Center, &n.layer, o));
+            let l = fill(self.styles.get(2), &|f| match f {
+                "longitud" => Some(Val::Num(r.length, 1)),
+                "pendiente" => Some(Val::Num(r.slope * 100.0, 2)),
+                "batea_ini" => Some(Val::Num(p.inv_start, 2)),
+                "batea_fin" => Some(Val::Num(p.inv_end, 2)),
+                f => pipe_field(f, &p.name, p.diameter, &p.material),
+            });
+            let k = l.len();
+            for (i, t) in l.into_iter().enumerate() {
+                out.push(Prim::text(mid.add(up.scale(th * (0.6 + 1.35 * (k - 1 - i) as f64))), th, ang, t, c, Align::Center, &n.layer, o));
+            }
         }
         for s in &n.structures {
             let o = Some(ObjRef::Structure(n.id, s.id));
@@ -873,8 +1111,20 @@ impl Project {
                 out.push(Prim { kind: PrimKind::Poly { pts: vec![s.p.add(P2::new(-r, -r)), s.p.add(P2::new(r, -r)), s.p.add(P2::new(r, r)), s.p.add(P2::new(-r, r))], closed: true }, color: col, width: 1.0, layer: n.layer.clone(), owner: o, z: None });
             }
             let inv = n.structure_invert(s.id).unwrap_or(s.rim);
-            out.push(Prim::text(s.p.add(P2::new(r * 1.3, r * 0.3)), th, 0.0, s.name.clone(), col, Align::Left, &n.layer, o));
-            out.push(Prim::text(s.p.add(P2::new(r * 1.3, -th * 1.1)), th * 0.8, 0.0, format!("T {:.2} / F {:.2}", s.rim, inv), col, Align::Left, &n.layer, o));
+            let l = fill(self.styles.get(1), &|f| match f {
+                "nombre" => Some(Val::Text(s.name.clone())),
+                "tapa" => Some(Val::Num(s.rim, 2)),
+                "fondo" => Some(Val::Num(inv, 2)),
+                "profundidad" => Some(Val::Num(s.rim - inv, 2)),
+                "diametro" => Some(Val::Num(s.diameter, 2)),
+                "norte" => Some(Val::Num(s.p.y, 3)),
+                "este" => Some(Val::Num(s.p.x, 3)),
+                _ => None,
+            });
+            for (i, t) in l.into_iter().enumerate() {
+                let (dy, h) = if i == 0 { (r * 0.3, th) } else { (-th * (1.1 + 1.1 * (i as f64 - 1.0)), th * 0.8) };
+                out.push(Prim::text(s.p.add(P2::new(r * 1.3, dy)), h, 0.0, t, col, Align::Left, &n.layer, o));
+            }
         }
         out
     }
@@ -893,7 +1143,14 @@ impl Project {
             if ang.abs() > std::f64::consts::FRAC_PI_2 {
                 ang += std::f64::consts::PI;
             }
-            out.push(Prim::text(mid.add(P2::new(-ang.sin(), ang.cos()).scale(th * 0.6)), th, ang, format!("{} Ø{:.0} {}", p.name, p.diameter * 1000.0, p.material), col, Align::Center, &n.layer, o));
+            let l = fill(self.styles.get(4), &|f| match f {
+                "longitud" => Some(Val::Num(a.p.with_z(n.centerline_z(a, p.diameter)).dist(b.p.with_z(n.centerline_z(b, p.diameter))), 1)),
+                f => pipe_field(f, &p.name, p.diameter, &p.material),
+            });
+            let k = l.len();
+            for (i, t) in l.into_iter().enumerate() {
+                out.push(Prim::text(mid.add(P2::new(-ang.sin(), ang.cos()).scale(th * (0.6 + 1.35 * (k - 1 - i) as f64))), th, ang, t, col, Align::Center, &n.layer, o));
+            }
         }
         for nd in &n.nodes {
             let o = Some(ObjRef::PNode(n.id, nd.id));
@@ -905,7 +1162,18 @@ impl Project {
                 _ => PrimKind::Circle { c: nd.p, r: r * 0.6 },
             };
             out.push(Prim { kind: shape, color: col, width: 1.5, layer: n.layer.clone(), owner: o, z: Some(nd.ground) });
-            out.push(Prim::text(nd.p.add(P2::new(r * 2.0, r)), th * 0.8, 0.0, format!("{} ({})", nd.name, nd.kind.label()), col, Align::Left, &n.layer, o));
+            let l = fill(self.styles.get(3), &|f| match f {
+                "nombre" => Some(Val::Text(nd.name.clone())),
+                "tipo" => Some(Val::Text(nd.kind.label().into())),
+                "terreno" => Some(Val::Num(nd.ground, 2)),
+                "demanda" => Some(Val::Num(nd.demand, 2)),
+                "norte" => Some(Val::Num(nd.p.y, 3)),
+                "este" => Some(Val::Num(nd.p.x, 3)),
+                _ => None,
+            });
+            for (i, t) in l.into_iter().enumerate() {
+                out.push(Prim::text(nd.p.add(P2::new(r * 2.0, r - th * 1.1 * i as f64)), th * 0.8, 0.0, t, col, Align::Left, &n.layer, o));
+            }
         }
         out
     }
@@ -923,14 +1191,14 @@ impl Project {
         let mut out = Vec::new();
         let (x0, x1, y0, y1) = (tx(s0), tx(s1), ty(v.datum), ty(v.top));
         // cuadrícula
-        let gh = v.grid_h.max(1.0);
+        let gh = v.grid_h.max(1.0).max((s1 - s0) / 2000.0);
         let mut s = (s0 / gh).ceil() * gh;
         while s <= s1 + 1e-6 {
             out.push(Prim::line(P2::new(tx(s), y0), P2::new(tx(s), y1), grid, layer, o).width(0.5));
             out.push(Prim::text(P2::new(tx(s), y0 - th * 1.6), th * 0.8, 0.0, station_text(s), frame, Align::Center, layer, o));
             s += gh;
         }
-        let gv = v.grid_v.max(0.01);
+        let gv = v.grid_v.max(0.01).max((v.top - v.datum) / 2000.0);
         let mut z = v.datum;
         while z <= v.top + 1e-6 {
             out.push(Prim::line(P2::new(x0, ty(z)), P2::new(x1, ty(z)), grid, layer, o).width(0.5));
@@ -944,8 +1212,11 @@ impl Project {
         for pid in &v.profile_ids {
             let Some(p) = self.profile(*pid) else { continue };
             let col = aci_rgb(p.color);
-            let pts: Vec<P2> = p.polyline(2.0).iter().map(|(s, z)| P2::new(tx(*s), ty(*z))).collect();
+            let gaps: &[(f64, f64)] = if let ProfileKind::Surface { gaps, .. } = &p.kind { gaps } else { &[] };
+            for run in split_gaps(&p.polyline(2.0), gaps) {
+            let pts: Vec<P2> = run.iter().map(|(s, z)| P2::new(tx(*s), ty(*z))).collect();
             out.push(Prim::poly(pts, col, layer, o).width(if matches!(p.kind, ProfileKind::Layout { .. }) { 2.0 } else { 1.4 }));
+            }
             if let ProfileKind::Layout { .. } = &p.kind {
                 for r in p.pvi_table() {
                     let q = P2::new(tx(r.station), ty(r.elevation));
@@ -965,7 +1236,7 @@ impl Project {
         for nid in &v.pipe_network_ids {
             let Some(n) = self.pipe_networks.iter().find(|n| n.id == *nid) else { continue };
             let col = aci_rgb(self.layer_color(&n.layer));
-            let sta = |p: P2| al.station_offset(p).map(|x| x.0);
+            let sta = |p: P2| al.station_offset_tol(p, 2.0).map(|x| x.0);
             for pp in &n.pipes {
                 let (Some(a), Some(b)) = (n.structure(pp.from), n.structure(pp.to)) else { continue };
                 let (Some(sa), Some(sb)) = (sta(a.p), sta(b.p)) else { continue };
@@ -986,7 +1257,7 @@ impl Project {
             let col = aci_rgb(self.layer_color(&n.layer));
             for pp in &n.pipes {
                 let (Some(a), Some(b)) = (n.node(pp.from), n.node(pp.to)) else { continue };
-                let (Some((sa, _)), Some((sb, _))) = (al.station_offset(a.p), al.station_offset(b.p)) else { continue };
+                let (Some((sa, _)), Some((sb, _))) = (al.station_offset_tol(a.p, 2.0), al.station_offset_tol(b.p, 2.0)) else { continue };
                 out.push(Prim::line(P2::new(tx(sa), ty(n.centerline_z(a, pp.diameter))), P2::new(tx(sb), ty(n.centerline_z(b, pp.diameter))), col, layer, o).width(1.6));
             }
         }
@@ -1025,7 +1296,7 @@ impl Project {
             let mut zz = datum;
             while zz <= top + 1e-6 {
                 out.push(Prim::line(P2::new(tx(-g.left_width), ty(zz)), P2::new(tx(g.right_width), ty(zz)), [70, 78, 90], layer, o).width(0.4));
-                out.push(Prim::text(P2::new(tx(-g.left_width) - th * 0.4, ty(zz) - th * 0.4), th * 0.7, 0.0, format!("{:.1}", zz), frame, Align::Right, layer, o));
+                out.push(Prim::text(P2::new(tx(-g.left_width) - th * 0.4, ty(zz) - th * 0.4), th * 0.7, 0.0, format!("{:.*}", crate::geom::decimals_for(step).max(1), zz), frame, Align::Right, layer, o));
                 zz += step;
             }
             let gx = nice_step(w / 8.0);
@@ -1037,7 +1308,9 @@ impl Project {
             }
             out.push(Prim { kind: PrimKind::Poly { pts: vec![P2::new(tx(-g.left_width), ty(datum)), P2::new(tx(g.right_width), ty(datum)), P2::new(tx(g.right_width), ty(top)), P2::new(tx(-g.left_width), ty(top))], closed: true }, color: frame, width: 1.0, layer: layer.into(), owner: o, z: None });
             out.push(Prim::line(P2::new(tx(0.0), ty(datum)), P2::new(tx(0.0), ty(top)), [150, 150, 150], layer, o).width(0.6));
-            out.push(Prim::poly(s.ground.iter().map(|(a, b)| P2::new(tx(*a), ty(*b))).collect(), [90, 200, 90], layer, o).width(1.4));
+            for run in split_gaps(&s.ground, &s.gaps) {
+                out.push(Prim::poly(run.iter().map(|(a, b)| P2::new(tx(*a), ty(*b))).collect(), [90, 200, 90], layer, o).width(1.4));
+            }
             if s.design.len() >= 2 {
                 out.push(Prim::poly(s.design.iter().map(|(a, b)| P2::new(tx(*a), ty(*b))).collect(), [230, 80, 70], layer, o).width(1.8));
             }
@@ -1068,6 +1341,239 @@ impl Project {
         id
     }
 
+    /// Hojas planta-perfil a lo largo de un eje: arriba la planta girada con el eje horizontal, abajo el
+    /// tramo de perfil que le corresponde. `overlap` = metros repetidos entre hojas vecinas.
+    pub fn create_plan_profile_sheets(&mut self, alignment_id: u64, paper: usize, scale: f64, overlap: f64) -> Result<(Vec<u64>, Vec<String>), String> {
+        let al = self.alignment(alignment_id).cloned().ok_or("Alineamiento no encontrado")?;
+        if al.length() < 1.0 || !(scale >= 1.0) {
+            return Err("El alineamiento no tiene longitud o la escala no es válida".into());
+        }
+        const OWN: &str = "Perfil para hojas - ";
+        let mut pv = match self.profile_views.iter().find(|v| v.alignment_id == alignment_id && !v.name.starts_with(OWN)) {
+            Some(v) => v.clone(),
+            None => return Err("Cree primero la vista de perfil de este alineamiento (comando PERFIL)".into()),
+        };
+        let (pn, w, h) = PAPERS[paper.min(PAPERS.len() - 1)];
+        let k = 1000.0 / scale;
+        let (m, foot) = (10.0, 24.0);
+        let (left, right) = (m + 18.0, w - m - 18.0);
+        let vw = right - left;
+        // cajetín abajo; perfil 45 % del alto útil y planta el resto
+        let useful = h - 2.0 * m - foot;
+        let ph = useful * 0.42;
+        let (py0, py1) = (m + foot + 12.0, m + foot + 12.0 + ph);
+        let (ty0, ty1) = (py1 + 12.0, h - m - 8.0);
+        let (s0, s1) = (al.start_station, al.end_station());
+        let cover = vw / k * 0.94; // metros de eje por hoja
+        let adv = cover - overlap.max(0.0);
+        if adv < cover * 0.3 {
+            return Err("El traslape es demasiado grande para esta escala y papel".into());
+        }
+        let n = if s1 - s0 <= cover { 1 } else { ((s1 - s0 - cover) / adv).ceil() as usize + 1 };
+        if n > 300 {
+            return Err(format!("Saldrían {} hojas: use una escala menor o un papel más grande", n));
+        }
+        self.ensure_layer("G-HOJA", 7);
+        // si con la exageración de la vista el perfil no cabe a lo alto, se dibuja otra vista más aplanada
+        let need = {
+            let ps: Vec<&Profile> = pv.profile_ids.iter().filter_map(|i| self.profile(*i)).collect();
+            let mut worst: f64 = 0.0;
+            for i in 0..n {
+                let a = s0 + adv * i as f64;
+                let z: Vec<f64> = (0..=60).map(|j| a + cover * j as f64 / 60.0).filter(|s| *s <= s1).flat_map(|s| ps.iter().filter_map(move |p| p.elevation_at(s))).collect();
+                let (lo, hi) = z.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |a, z| (a.0.min(*z), a.1.max(*z)));
+                worst = worst.max(hi - lo);
+            }
+            worst * 1.15
+        };
+        let fit = if need > 0.0 { ph / k / need } else { pv.vexag };
+        self.profile_views.retain(|v| v.name != format!("{OWN}{}", al.name));
+        if pv.vexag > fit {
+            let below = pv.origin.y - 40.0 * self.settings.th();
+            pv.vexag = [10.0, 5.0, 4.0, 2.5, 2.0, 1.0].into_iter().find(|v| *v <= fit).unwrap_or(fit);
+            pv.id = self.new_id();
+            pv.name = format!("{OWN}{}", al.name);
+            pv.origin = P2::new(pv.origin.x, below - (pv.top - pv.datum) * pv.vexag);
+            self.profile_views.push(pv.clone());
+        }
+        let ground = pv.profile_ids.iter().filter_map(|i| self.profile(*i)).map(|p| p.clone()).collect::<Vec<_>>();
+        let mut out = Vec::new();
+        let mut warns = Vec::new();
+        for i in 0..n {
+            let a = s0 + adv * i as f64;
+            let b = (a + cover).min(s1);
+            // hoja única: el tramo va centrado
+            let mid = if n == 1 { 0.5 * (a + b) } else { a + cover / 2.0 };
+            let (Some((pa, _)), Some((pb, _))) = (al.point_at(a, 0.0), al.point_at(b, 0.0)) else { continue };
+            // eje horizontal: se gira la cuerda y se centra la caja del tramo ya girado
+            let twist = if pa.dist(pb) > 1e-6 { -(pb.y - pa.y).atan2(pb.x - pa.x) } else { 0.0 };
+            let steps = 60;
+            let rot = BBox::from_points((0..=steps).filter_map(|j| al.point_at(a + (b - a) * j as f64 / steps as f64, 0.0)).map(|p| p.0.rotate(twist)));
+            let c = P2::new(if n == 1 { rot.center().x } else { rot.min.x + cover / 2.0 }, 0.5 * (rot.min.y + rot.max.y)).rotate(-twist);
+            if rot.height() > (ty1 - ty0) / k * 0.95 {
+                warns.push(format!("Hoja {}: el eje gira tanto que no cabe a lo alto de la ventana de planta; use una escala menor (p. ej. 1:{:.0})", i + 1, scale * rot.height() / ((ty1 - ty0) / k * 0.9)));
+            }
+            let plan = crate::cad::PaperViewport { center: P2::new((left + right) / 2.0, (ty0 + ty1) / 2.0), w: vw, h: ty1 - ty0, view_center: c, view_height: (ty1 - ty0) / k, twist, show: crate::cad::ViewShow::Plan };
+            // cotas del tramo: se centra en lo que hay en esta hoja, redondeado a la cuadrícula
+            let mut zs = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in &ground {
+                for j in 0..=steps {
+                    if let Some(z) = p.elevation_at(a + (b - a) * j as f64 / steps as f64) {
+                        zs = (zs.0.min(z), zs.1.max(z));
+                    }
+                }
+            }
+            if zs.0 > zs.1 {
+                zs = (pv.datum, pv.top);
+            }
+            let zspan = ph / k / pv.vexag;
+            let gv = pv.grid_v.max(0.01);
+            let zc = 0.5 * (zs.0 + zs.1);
+            let x_of = |st: f64| pv.origin.x + (st - s0);
+            let y_of = |z: f64| pv.origin.y + (z - pv.datum) * pv.vexag;
+            let prof = crate::cad::PaperViewport { center: P2::new((left + right) / 2.0, (py0 + py1) / 2.0), w: vw, h: ph, view_center: P2::new(x_of(mid), y_of(zc)), view_height: ph / k, twist: 0.0, show: crate::cad::ViewShow::Profile(pv.id) };
+            let mut g: Vec<(Geometry, u8)> = Vec::new();
+            let rect = |x0: f64, y0: f64, x1: f64, y1: f64| crate::edit::rectangle(P2::new(x0, y0), P2::new(x1, y1));
+            let text = |x: f64, y: f64, h: f64, rot: f64, t: String| Geometry::Text { p: P2::new(x, y), h, rot, text: t };
+            let line = |a: P2, b: P2| Geometry::Line { a: a.with_z(0.0), b: b.with_z(0.0) };
+            g.push((rect(m, m, w - m, h - m), 7));
+            g.push((rect(left, ty0, right, ty1), 7));
+            g.push((rect(left, py0, right, py1), 7));
+            // abscisas y cotas del perfil, siempre visibles aunque la vista original quede fuera del recorte
+            let mut st = (a / pv.grid_h.max(1.0)).ceil() * pv.grid_h.max(1.0);
+            while st <= b + 1e-6 {
+                let x = prof.to_paper(P2::new(x_of(st), 0.0)).x;
+                if x > left && x < right {
+                    g.push((line(P2::new(x, py0), P2::new(x, py0 - 1.5)), 7));
+                    g.push((text(x + 0.8, py0 - 10.5, 1.8, std::f64::consts::FRAC_PI_2, station_text(st)), 7));
+                }
+                st += pv.grid_h.max(1.0);
+            }
+            let mut z = ((zc - zspan / 2.0) / gv).ceil() * gv;
+            let dec = crate::geom::decimals_for(gv).max(1);
+            while z <= zc + zspan / 2.0 {
+                let y = prof.to_paper(P2::new(0.0, y_of(z))).y;
+                g.push((line(P2::new(left - 1.5, y), P2::new(left, y)), 7));
+                g.push((text(left - 16.5, y - 0.9, 1.8, 0.0, format!("{:.*}", dec, z)), 7));
+                g.push((text(right + 1.5, y - 0.9, 1.8, 0.0, format!("{:.*}", dec, z)), 7));
+                z += gv;
+            }
+            // líneas de empalme con la hoja vecina
+            for (on, st, t) in [(i > 0, a + overlap.max(0.0) / 2.0, i), (i + 1 < n, b - overlap.max(0.0) / 2.0, i + 2)] {
+                if let (true, Some((p, az))) = (on, al.point_at(st, 0.0)) {
+                    let q = plan.to_paper(p);
+                    let d = P2::new(az.cos(), -az.sin()).rotate(twist);
+                    let l = 25.0_f64.min((ty1 - ty0) * 0.3);
+                    g.push((line(q.sub(d.scale(l)), q.add(d.scale(l))), 1));
+                    let lbl = format!("EMPALME {} — VER HOJA {}", station_text(st), t);
+                    // hacia adentro de la hoja en los dos extremos
+                    let dx = if t > i { -(lbl.chars().count() as f64) * 2.0 * 0.62 - 1.0 } else { 1.0 };
+                    let e = if d.y > 0.0 { q.sub(d.scale(l)) } else { q.add(d.scale(l)) };
+                    g.push((text(e.x + dx, e.y + 1.0, 2.0, 0.0, lbl), 1));
+                }
+            }
+            // norte girado con la planta
+            let nc = P2::new(right - 12.0, ty1 - 14.0);
+            let up = P2::new(0.0, 1.0).rotate(twist);
+            g.push((Geometry::Hatch { loops: vec![vec![nc.add(up.scale(9.0)), nc.add(up.perp().scale(3.0)).sub(up.scale(4.0)), nc]], solid: true, angle: 0.0, spacing: 1.0, cross: false }, 7));
+            g.push((Geometry::Polyline { pts: vec![nc.add(up.scale(9.0)), nc.sub(up.perp().scale(3.0)).sub(up.scale(4.0)), nc], closed: true, elevation: 0.0 }, 7));
+            let nt = nc.add(up.scale(11.5));
+            g.push((text(nt.x - 1.0, nt.y - 1.2, 3.0, 0.0, "N".into()), 7));
+            g.push((text(left + 2.0, ty1 - 5.0, 3.0, 0.0, format!("PLANTA  ESC. 1:{:.0}", scale)), 7));
+            g.push((text(left + 2.0, py1 - 5.0, 3.0, 0.0, format!("PERFIL  ESC. H 1:{:.0}  V 1:{:.0}", scale, scale / pv.vexag)), 7));
+            // cajetín
+            let sheet = format!("{} de {}", i + 1, n);
+            let cells: [(&str, String, f64); 6] = [
+                ("PROYECTO", self.name.clone(), 0.27),
+                ("CONTENIDO", format!("Planta-perfil {}", al.name), 0.23),
+                ("TRAMO", format!("{} a {}", station_text(a), station_text(b)), 0.18),
+                ("SISTEMA", self.settings.coordinate_system.split(" (").next().unwrap_or("").to_string(), 0.18),
+                ("ESCALA", format!("1:{:.0}", scale), 0.06),
+                ("HOJA", sheet, 0.08),
+            ];
+            let mut x = m;
+            for (lbl, v, f) in cells {
+                let cw = (w - 2.0 * m) * f;
+                g.push((rect(x, m, x + cw, m + 14.0), 7));
+                g.push((text(x + 1.5, m + 10.2, 1.8, 0.0, lbl.into()), 8));
+                // el texto se achica para caber completo; nunca se corta
+                let hh = 2.8_f64.min((cw - 3.0) / (v.chars().count().max(1) as f64 * 0.80));
+                g.push((text(x + 1.5, m + 3.5, hh, 0.0, v), 7));
+                x += cw;
+            }
+            let ents = g.into_iter().map(|(geom, c)| Entity { id: self.new_id(), layer: "G-HOJA".into(), color: Some(c), geom, z: 0.0, thick: 0.0 }).collect();
+            let name = format!("PP {} {:02}", al.name, i + 1);
+            // al regenerar se conserva la misma hoja (su id), no se crea otra
+            let id = match self.layouts.iter().find(|l| l.name == name) {
+                Some(l) => l.id,
+                None => self.create_layout(&name, paper, scale, plan.view_center),
+            };
+            let l = self.layouts.iter_mut().find(|l| l.id == id).unwrap();
+            (l.paper, l.paper_w, l.paper_h, l.scale, l.center) = (pn.into(), w, h, scale, plan.view_center);
+            l.paper_space = Some(crate::cad::PaperSpace { sheet_min: P2::default(), sheet_max: P2::new(w, h), entities: ents, viewports: vec![plan, prof] });
+            out.push(id);
+        }
+        // hojas sobrantes de una generación anterior más larga
+        let pre = format!("PP {} ", al.name);
+        self.layouts.retain(|l| out.contains(&l.id) || !(l.name.starts_with(&pre) && l.name[pre.len()..].chars().all(|c| c.is_ascii_digit())));
+        Ok((out, warns))
+    }
+
+    /// Explanación sobre una superficie: crea la superficie terminada y dibuja borde, pie/cabeza de talud y
+    /// marcas. Devuelve el resumen.
+    pub fn create_grading(&mut self, name: &str, pad: &[P2], z: f64, cut: f64, fill: f64, max_width: f64, ground: u64) -> Result<String, String> {
+        let tin = self.surface(ground).map(|s| s.tin.clone()).ok_or("Elija una superficie de terreno")?;
+        let g = crate::grading::build(pad, z, cut, fill, max_width, &tin)?;
+        let name = if name.trim().is_empty() { format!("Explanación {}", self.surfaces.iter().filter(|s| s.name.starts_with("Explanación")).count() + 1) } else { name.trim().to_string() };
+        let id = self.new_id();
+        let mut s = Surface::new(id, &name);
+        s.definition.extra_points = g.tin.vertices.clone();
+        s.definition.breaklines = vec![g.pad.iter().chain(std::iter::once(&g.pad[0])).map(|p| p.with_z(z)).collect(), g.daylight.clone()];
+        s.definition.boundary = Some(g.daylight.iter().take(g.daylight.len() - 1).map(|p| p.xy()).collect());
+        s.style.show_triangles = false;
+        s.style.show_border = false;
+        s.style.show_contours = false;
+        s.tin = g.tin.clone();
+        self.surfaces.push(s);
+        self.ensure_layer("C-GRAD-PLAT", 6);
+        self.ensure_layer("C-GRAD-CORTE", 1);
+        self.ensure_layer("C-GRAD-RELLENO", 3);
+        let mut add = |geom: Geometry, layer: &str| {
+            let id = self.new_id();
+            self.entities.push(Entity { id, layer: layer.into(), color: None, geom, z: 0.0, thick: 0.0 });
+        };
+        add(Geometry::Polyline { pts: g.pad.clone(), closed: true, elevation: z }, "C-GRAD-PLAT");
+        // la línea de encuentro cambia de color entre corte y relleno
+        let n = g.rays.len();
+        let start = (0..n).find(|i| g.rays[*i].2 != g.rays[(i + n - 1) % n].2).unwrap_or(0);
+        let mut run = vec![g.rays[start].1];
+        for k in 0..n {
+            let (a, b) = (g.rays[(start + k) % n], g.rays[(start + k + 1) % n]);
+            run.push(b.1);
+            if a.2 != b.2 || k + 1 == n {
+                add(Geometry::Polyline3d { pts: std::mem::replace(&mut run, vec![b.1]), closed: false }, if a.2 { "C-GRAD-CORTE" } else { "C-GRAD-RELLENO" });
+            }
+        }
+        // marcas: larga y corta alternadas, siempre desde arriba del talud
+        let every = (n / 80).max(1);
+        for (j, (o, d, c)) in g.rays.iter().step_by(every).enumerate() {
+            let (top, bot) = if *c { (*d, *o) } else { (*o, *d) };
+            let f = if j % 2 == 0 { 1.0 } else { 0.45 };
+            add(Geometry::Line { a: top, b: P3::new(top.x + (bot.x - top.x) * f, top.y + (bot.y - top.y) * f, top.z + (bot.z - top.z) * f) }, if *c { "C-GRAD-CORTE" } else { "C-GRAD-RELLENO" });
+        }
+        let mut m = format!("«{}» a cota {:.3}: corte {:.1} m³, relleno {:.1} m³, neto {:+.1} m³ (corte − relleno), área intervenida {:.1} m²", name, z, g.volume.cut, g.volume.fill, g.volume.cut - g.volume.fill, g.volume.area);
+        for w in g.warnings {
+            m += &format!(". Aviso: {}", w);
+        }
+        Ok(m)
+    }
+
+    /// Cómo pasar de este dibujo a longitud y latitud.
+    pub fn crs(&self) -> Option<crate::crs::Crs> {
+        use crate::crs::*;
+        self.geo.map(Crs::local).or_else(|| code_in(&self.settings.coordinate_system).and_then(Tm::epsg).map(Crs::Tm))
+    }
+
     fn plot_viewport(&self, pg: &mut Page, prims: &[Prim], vp: (f64, f64, f64, f64), scale: f64, center: P2) {
         let (vx, vy, vw, vh) = vp;
         let k = 1000.0 / scale;
@@ -1086,13 +1592,9 @@ impl Project {
     pub fn paper_prims(&self, l: &Layout) -> Vec<Prim> {
         let Some(ps) = &l.paper_space else { return vec![] };
         let mut out = Vec::new();
+        let look = self.layer_lookup();
         for e in &ps.entities {
-            let lc = match self.layer(&e.layer) {
-                Some(ly) if !ly.visible() => continue,
-                Some(ly) => ly.color,
-                None => 7,
-            };
-            out.extend(crate::cad::entity_prims(e, lc));
+            out.extend(crate::cad::entity_prims_with(e, &look));
         }
         out
     }
@@ -1108,7 +1610,7 @@ impl Project {
                 let q = v.to_paper(p);
                 (q.x, q.y)
             };
-            plot_mapped(&mut pg, prims, Some(rect), &win, &map, v.k(), v.twist, &labels);
+            plot_mapped(&mut pg, prims.iter().filter(|p| v.show.admits(p)), Some(rect), &win, &map, v.k(), v.twist, &labels);
         }
         let paper = self.paper_prims(l);
         let all = BBox { min: P2::new(-1e9, -1e9), max: P2::new(1e9, 1e9) };
@@ -1127,7 +1629,11 @@ impl Project {
         for v in &l.viewports {
             pg.fill([255, 255, 255]);
             pg.fill_rect(v.x, v.y, v.w, v.h);
-            self.plot_viewport(&mut pg, prims, (v.x, v.y, v.w, v.h), v.scale, v.center);
+            if (v.scale - l.scale).abs() > 1e-6 {
+                self.plot_viewport(&mut pg, &self.render_at(v.scale), (v.x, v.y, v.w, v.h), v.scale, v.center);
+            } else {
+                self.plot_viewport(&mut pg, prims, (v.x, v.y, v.w, v.h), v.scale, v.center);
+            }
             pg.stroke(black, 0.35);
             pg.rect(v.x, v.y, v.w, v.h);
             if !v.title.is_empty() {
@@ -1197,9 +1703,29 @@ impl Project {
         pg
     }
 
+    /// Dibujo con los rótulos al tamaño que corresponde a una ventana 1:`scale`: así el texto se imprime a la
+    /// altura configurada aunque la escala de anotación del modelo sea otra.
+    pub fn render_at(&self, scale: f64) -> Vec<Prim> {
+        VIEW_SCALE.with(|c| c.set(if scale.is_finite() { scale } else { 0.0 }));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.render()));
+        VIEW_SCALE.with(|c| c.set(0.0));
+        r.unwrap_or_default()
+    }
+
     pub fn export_pdf(&self, layout_ids: &[u64]) -> Vec<u8> {
-        let prims = self.render();
-        let pages: Vec<Page> = layout_ids.iter().filter_map(|id| self.layouts.iter().find(|l| l.id == *id)).map(|l| self.plot_layout(l, &prims)).collect();
+        let ls: Vec<&Layout> = layout_ids.iter().filter_map(|id| self.layouts.iter().find(|l| l.id == *id)).collect();
+        let mut cache: Vec<(f64, Vec<Prim>)> = Vec::new();
+        let mut pages: Vec<Page> = Vec::new();
+        for l in ls {
+            // con muchas ventanas de escalas distintas se guarda solo la última
+            if cache.first().map(|c| (c.0 - l.scale).abs() > 1e-6).unwrap_or(true) {
+                cache = vec![(l.scale, self.render_at(l.scale))];
+            }
+            pages.push(self.plot_layout(l, &cache[0].1));
+        }
+        if pages.is_empty() {
+            pages.push(Page::new(297.0, 210.0)); // un PDF sin páginas no abre en ningún visor
+        }
         write_pdf(&pages, &self.name)
     }
 
@@ -1218,11 +1744,21 @@ impl Project {
     }
 
     pub fn import_dxf(&mut self, bytes: &[u8]) -> Result<String, String> {
-        let imp = crate::dxf::read_dxf(bytes)?;
+        let imp = crate::dxf::read_dxf_with(bytes, true)?;
         for l in &imp.layers {
             if self.layer(&l.name).is_none() {
                 self.layers.push(l.clone());
             }
+        }
+        let mut located = None;
+        // al abrir un DWG con mapa se enciende el mapa, como en Civil 3D; al insertar en otro dibujo manda ese dibujo
+        if let Some((code, local)) = imp.geo.as_ref().filter(|_| self.entities.is_empty() && self.geo.is_none()).and_then(|g| g.resolve()) {
+            if let Some(c) = code {
+                self.settings.coordinate_system = crate::crs::label(c);
+                located = Some(crate::crs::label(c));
+            }
+            self.geo = local;
+            self.basemap = Some(Default::default());
         }
         for ln in &imp.label_layers {
             self.ensure_layer(ln, 7);
@@ -1230,11 +1766,32 @@ impl Project {
                 ly.label_scale = Some(imp.label_scale);
             }
         }
-        let n = imp.entities.len();
-        for (g, (layer, color)) in imp.entities.into_iter().zip(imp.entity_layers.into_iter()) {
-            self.ensure_layer(&layer, 7);
+        let n0 = imp.entities.len();
+        let mut known: std::collections::HashSet<String> = self.layers.iter().map(|l| l.name.clone()).collect();
+        let mut n = 0;
+        let mut nb = 0;
+        for ((g, (layer, color)), (z, thick)) in imp.entities.into_iter().zip(imp.entity_layers.into_iter()).zip(imp.entity_z) {
+            if !g.is_finite() {
+                continue;
+            }
+            n += 1;
+            if known.insert(layer.clone()) {
+                self.ensure_layer(&layer, 7);
+            }
+            if let Geometry::Insert(i) = &g {
+                nb += 1;
+                self.adopt_blocks(i);
+            }
             let id = self.new_id();
-            self.entities.push(Entity { id, layer, color, geom: g });
+            self.entities.push(Entity { id, layer, color, geom: g, z, thick });
+        }
+        if nb > 0 {
+            self.relink_blocks();
+        }
+        for x in &imp.xrefs {
+            for a in &x.places {
+                self.add_xref(&x.name, &x.path, *a);
+            }
         }
         let mut nl = 0;
         for il in imp.layouts {
@@ -1247,7 +1804,7 @@ impl Project {
             for (g, layer, color) in il.entities {
                 self.ensure_layer(&layer, 7);
                 let id = self.new_id();
-                let mut e = Entity { id, layer, color, geom: g };
+                let mut e = Entity { id, layer, color, geom: g, z: 0.0, thick: 0.0 };
                 e.transform(&|p: P2| P2::new(p.x - o.x, p.y - o.y), 0.0, 1.0);
                 ents.push(e);
             }
@@ -1282,20 +1839,60 @@ impl Project {
             nl += 1;
         }
         let mut msg = format!("Se importaron {} entidades", n);
+        if n < n0 {
+            msg += &format!(" (se descartaron {} con coordenadas no válidas)", n0 - n);
+        }
+        if imp.truncated {
+            msg += ". ATENCIÓN: el dibujo supera el límite de 3 millones de objetos y quedó incompleto";
+        }
         if nl > 0 {
             msg += &format!(" y {} presentaciones", nl);
         }
         if imp.blocks_expanded > 0 {
             msg += &format!(" ({} inserciones de bloque expandidas)", imp.blocks_expanded);
         }
+        if nb > 0 {
+            msg += &format!(", {nb} de ellas bloques");
+        }
+        if !imp.xrefs.is_empty() {
+            msg += &format!(". Usa {} referencias externas: {}", imp.xrefs.len(), imp.xrefs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", "));
+        }
+        if let Some(l) = located {
+            msg += &format!(". Trae ubicación geográfica ({l}): se encendió el mapa satelital");
+        }
+        if imp.curved_faces > 0 {
+            msg += &format!(". {} caras curvas de sólidos no se dibujan", imp.curved_faces);
+        }
         if imp.proxies > 0 {
             msg += &format!(". {} objetos de Civil 3D (superficies, alineamientos…) no traen geometría legible: expórtelos desde Civil 3D a LandXML, o use EXPORTTOAUTOCAD antes de abrir el DWG", imp.proxies);
+        }
+        if imp.skipped.contains_key("GEOMAPIMAGE") {
+            msg += ". Trae un mapa capturado que solo abre AutoCAD: enciéndalo aquí con MAPA";
         }
         if !imp.skipped.is_empty() {
             let s: Vec<String> = imp.skipped.iter().map(|(k, v)| format!("{} ×{}", k, v)).collect();
             msg += &format!(" (omitidas: {})", s.join(", "));
         }
         Ok(msg)
+    }
+
+    /// Trae al proyecto la definición de una inserción importada (y las que use por dentro). Si ya hay otra
+    /// distinta con el mismo nombre se conserva la del proyecto, igual que al insertar en AutoCAD.
+    fn adopt_blocks(&mut self, i: &crate::cad::Insert) {
+        if self.block(&i.name).is_some() {
+            return;
+        }
+        if let Some(d) = &i.def {
+            self.blocks.push(d.clone());
+            for e in &d.entities {
+                if self.layer(&e.layer).is_none() {
+                    self.ensure_layer(&e.layer, 7);
+                }
+                if let Geometry::Insert(j) = &e.geom {
+                    self.adopt_blocks(j);
+                }
+            }
+        }
     }
 
     /// Convierte puntos y polilíneas 3D seleccionadas del DXF en datos de superficie.
@@ -1309,6 +1906,17 @@ impl Project {
                 Geometry::Polyline { pts: v, elevation, .. } => pts.extend(v.iter().map(|p| p.with_z(*elevation))),
                 Geometry::Line { a, b } => breaks.push(vec![*a, *b]),
                 Geometry::Face3d { pts: f } => pts.extend(f.iter().copied()),
+                Geometry::Mesh { v, .. } => pts.extend(v.iter().copied()),
+                Geometry::Circle { .. } | Geometry::Arc { .. } if e.z != 0.0 => pts.extend(e.outline().into_iter().flatten().map(|p| p.with_z(e.z))),
+                // un bloque de punto acotado: su cota de inserción, o el atributo que sea un número
+                Geometry::Insert(i) => {
+                    let num = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok();
+                    let z = if e.z != 0.0 { Some(e.z) } else {
+                        let up = |a: &crate::cad::Attrib| a.tag.to_uppercase();
+                        i.attribs.iter().find(|a| ["COTA", "ELEV", "ELEVACION", "ELEVATION", "Z", "ALTURA"].contains(&up(a).as_str())).and_then(|a| num(&a.text))
+                    };
+                    pts.extend(z.map(|z| i.p.with_z(z)));
+                }
                 Geometry::Text { p, text, .. } => {
                     if let Ok(z) = text.trim().replace(',', ".").parse::<f64>() {
                         pts.push(p.with_z(z));
@@ -1363,7 +1971,7 @@ impl Project {
             }
             for (n, samples) in surfs {
                 let pid = self.new_id();
-                self.profiles.push(Profile { id: pid, name: n, alignment_id: id, kind: ProfileKind::Surface { surface_id: 0, samples }, color: 3 });
+                self.profiles.push(Profile { id: pid, name: n, alignment_id: id, kind: ProfileKind::Surface { surface_id: 0, samples, gaps: vec![] }, color: 3 });
             }
         }
         for mut net in imp.networks {
@@ -1371,7 +1979,11 @@ impl Project {
             parts.push(format!("red «{}»", net.name));
             self.pipe_networks.push(net);
         }
-        Ok(if parts.is_empty() { "El archivo no tenía objetos compatibles".into() } else { format!("Importado: {}", parts.join(", ")) })
+        let mut m = if parts.is_empty() { "El archivo no tenía objetos compatibles".to_string() } else { format!("Importado: {}", parts.join(", ")) };
+        for w in imp.warnings {
+            m += &format!(". {}", w);
+        }
+        Ok(m)
     }
 
     /// Informe general de cantidades del proyecto.
@@ -1409,6 +2021,48 @@ impl Project {
         }
         s
     }
+}
+
+/// Elementos de una lista que sí se dejan leer, buscando por mitades los dañados.
+fn recover_items(acc: &serde_json::Value, key: &str, items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut probe = acc.clone();
+    if let Some(o) = probe.as_object_mut() {
+        for (k, v) in o.iter_mut() {
+            if k != "layers" && v.is_array() {
+                *v = serde_json::Value::Array(vec![]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![items];
+    while let Some(chunk) = stack.pop() {
+        probe[key] = serde_json::Value::Array(chunk.clone());
+        if serde_json::from_value::<Project>(probe.clone()).is_ok() {
+            out.extend(chunk);
+        } else if chunk.len() > 1 {
+            let mut left = chunk;
+            let right = left.split_off(left.len() / 2);
+            stack.push(right);
+            stack.push(left);
+        }
+    }
+    out
+}
+
+/// Separa una serie en tramos donde hay un hueco.
+fn split_gaps<'a>(v: &'a [(f64, f64)], gaps: &[(f64, f64)]) -> Vec<&'a [(f64, f64)]> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    for i in 1..v.len() {
+        if gaps.iter().any(|g| (g.0 - v[i - 1].0).abs() < 1e-6 && (g.1 - v[i].0).abs() < 1e-6) {
+            out.push(&v[from..i]);
+            from = i;
+        }
+    }
+    if from < v.len() {
+        out.push(&v[from..]);
+    }
+    out
 }
 
 fn renumber(new: &[CogoPoint], existing: &[CogoPoint]) -> (Vec<CogoPoint>, usize) {
@@ -1452,17 +2106,28 @@ pub fn nice_step(x: f64) -> f64 {
     k * e
 }
 
+fn pipe_field(f: &str, name: &str, d: f64, material: &str) -> Option<Val> {
+    Some(match f {
+        "nombre" => Val::Text(name.into()),
+        "diametro" => Val::Num(d * 1000.0, 0),
+        "pulgadas" => Val::Num(d / 0.0254, 1),
+        "material" => Val::Text(material.into()),
+        _ => return None,
+    })
+}
+
 /// Primitiva más cercana a un punto (para selección).
-pub fn pick(prims: &[Prim], p: P2, tol: f64) -> Option<ObjRef> {
+pub fn pick<'a>(prims: impl IntoIterator<Item = &'a Prim>, p: P2, tol: f64) -> Option<ObjRef> {
     let mut best: Option<(f64, ObjRef, u8)> = None;
     for pr in prims {
         let Some(o) = pr.owner else { continue };
         let prio = match o {
-            ObjRef::Point(_) | ObjRef::Structure(..) | ObjRef::PNode(..) => 0,
+            ObjRef::Tag(_) | ObjRef::Point(_) | ObjRef::Structure(..) | ObjRef::PNode(..) => 0,
             ObjRef::Pipe(..) | ObjRef::PPipe(..) | ObjRef::Entity(_) => 1,
             ObjRef::Alignment(_) | ObjRef::Corridor(_) => 2,
             _ => 3,
         };
+        let prio = if matches!(pr.kind, PrimKind::Image { .. }) { 4 } else { prio };
         let d = match &pr.kind {
             PrimKind::Poly { pts, closed } => {
                 let mut d = f64::INFINITY;
@@ -1475,7 +2140,10 @@ pub fn pick(prims: &[Prim], p: P2, tol: f64) -> Option<ObjRef> {
                 d
             }
             PrimKind::Marker { p: q } => q.dist(p),
-            PrimKind::Circle { c, r } => (c.dist(p) - r).abs().min(if c.dist(p) < *r { 0.0 } else { f64::INFINITY }),
+            PrimKind::Circle { c, r } => {
+                // un pozo se designa en cualquier parte de su símbolo; un círculo dibujado, solo por el borde
+                if prio == 0 && c.dist(p) < *r { 0.0 } else { (c.dist(p) - r).abs() }
+            }
             PrimKind::Text { .. } => {
                 if pr.bbox().contains(p) {
                     tol * 0.9
@@ -1483,7 +2151,13 @@ pub fn pick(prims: &[Prim], p: P2, tol: f64) -> Option<ObjRef> {
                     f64::INFINITY
                 }
             }
-            PrimKind::Tri { .. } => continue,
+            PrimKind::Image { quad, .. } => {
+                if crate::geom::point_in_polygon(p, quad) { tol } else { continue }
+            }
+            // un sombreado se designa haciendo clic en cualquier parte de su relleno, si no hay nada encima
+            PrimKind::Tri { pts } => {
+                if matches!(o, ObjRef::Entity(_)) && crate::geom::point_in_polygon(p, pts) { tol } else { continue }
+            }
         };
         if d <= tol {
             let better = match best {
@@ -1579,7 +2253,9 @@ pub fn print_color(c: Rgb) -> Rgb {
 }
 
 /// Dibuja primitivas en una página con una transformación modelo→papel cualquiera (k = mm por unidad).
-fn plot_mapped(pg: &mut Page, prims: &[Prim], clip: Option<(f64, f64, f64, f64)>, win: &BBox, map: &dyn Fn(P2) -> (f64, f64), k: f64, rot_off: f64, labels: &std::collections::HashMap<String, f64>) {
+#[allow(clippy::too_many_arguments)]
+fn plot_mapped<'a>(pg: &mut Page, prims: impl IntoIterator<Item = &'a Prim>, clip: Option<(f64, f64, f64, f64)>, win: &BBox, map: &dyn Fn(P2) -> (f64, f64), k: f64, rot_off: f64, labels: &std::collections::HashMap<String, f64>) {
+    let ok = |v: &(f64, f64)| v.0.is_finite() && v.1.is_finite() && v.0.abs() < 1e7 && v.1.abs() < 1e7;
     if let Some((x, y, w, h)) = clip {
         pg.clip_begin(x, y, w, h);
     }
@@ -1595,7 +2271,7 @@ fn plot_mapped(pg: &mut Page, prims: &[Prim], clip: Option<(f64, f64, f64, f64)>
             }
             PrimKind::Poly { pts, closed } => {
                 pg.stroke(c, 0.13 * p.width as f64);
-                let v: Vec<(f64, f64)> = pts.iter().map(|q| map(*q)).collect();
+                let v: Vec<(f64, f64)> = pts.iter().map(|q| map(*q)).filter(ok).collect();
                 pg.polyline(&v, *closed);
             }
             PrimKind::Circle { c: cc, r } => {
@@ -1610,8 +2286,12 @@ fn plot_mapped(pg: &mut Page, prims: &[Prim], clip: Option<(f64, f64, f64, f64)>
                 pg.line((x - s, y - s), (x + s, y + s));
                 pg.line((x - s, y + s), (x + s, y - s));
             }
+            PrimKind::Image { path, quad } => pg.image(path, quad.map(map)),
             PrimKind::Text { p: q, h, rot, s, align } => {
                 let (x, y) = map(*q);
+                if !ok(&(x, y)) || !h.is_finite() || !rot.is_finite() {
+                    continue;
+                }
                 let (hh, ang, al) = label_text(*h, k, *rot + rot_off, *align, labels.get(&p.layer).copied());
                 let a = match al {
                     Align::Left => 0,

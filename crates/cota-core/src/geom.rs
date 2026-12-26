@@ -74,6 +74,9 @@ impl P3 {
     pub fn sub(self, o: P3) -> P3 {
         P3::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
+    pub fn dot(self, o: P3) -> f64 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
     pub fn cross(self, o: P3) -> P3 {
         P3::new(
             self.y * o.z - self.z * o.y,
@@ -198,14 +201,21 @@ pub fn bearing_text(az: f64) -> String {
     format!("{} {} {}", ns, deg_to_dms(ang), ew)
 }
 
-/// Abscisa al estilo colombiano: K0+125.40
+/// Abscisa al estilo colombiano: K0+125.40. Redondea al centímetro ANTES de separar los kilómetros
+/// (999.998 es K1+000.00, no K0+999.99).
 pub fn station_text(st: f64) -> String {
-    let neg = st < 0.0;
-    let s = st.abs();
-    let k = (s / 1000.0).floor();
-    let rest = s - k * 1000.0;
-    let rest = if rest > 999.995 { 999.99 } else { rest };
-    format!("{}K{}+{:06.2}", if neg { "-" } else { "" }, k as i64, rest)
+    let cm = (st.abs() * 100.0).round();
+    let neg = st < 0.0 && cm > 0.0;
+    let k = (cm / 100_000.0).floor();
+    format!("{}K{}+{:06.2}", if neg { "-" } else { "" }, k as i64, (cm - k * 100_000.0) / 100.0)
+}
+
+/// Decimales necesarios para escribir múltiplos de `step` sin mentir (0.5 → 1, 0.25 → 2, 2 → 0).
+pub fn decimals_for(step: f64) -> usize {
+    (0..4).find(|d| {
+        let v = step.abs() * 10f64.powi(*d as i32);
+        (v - v.round()).abs() < 1e-6
+    }).unwrap_or(4)
 }
 
 /// Distancia mínima de un punto a un segmento y parámetro t.
@@ -253,11 +263,12 @@ pub fn polygon_area(pts: &[P2]) -> f64 {
     if n < 3 {
         return 0.0;
     }
+    // relativo al primer vértice: con coordenadas de millones (MAGNA-SIRGAS) los productos cruzados
+    // directos pierden varios cm² por cancelación
+    let o = pts[0];
     let mut a = 0.0;
-    for i in 0..n {
-        let p = pts[i];
-        let q = pts[(i + 1) % n];
-        a += p.x * q.y - q.x * p.y;
+    for i in 1..n - 1 {
+        a += pts[i].sub(o).cross(pts[i + 1].sub(o));
     }
     a * 0.5
 }
@@ -377,6 +388,61 @@ pub fn offset_polyline(pts: &[P2], d: f64) -> Vec<P2> {
         }
     }
     out
+}
+
+/// Offset de un polígono cerrado (sin repetir el primer vértice); todas las esquinas se resuelven a inglete.
+pub fn offset_ring(pts: &[P2], d: f64) -> Vec<P2> {
+    let n = pts.len();
+    if n < 3 {
+        return offset_polyline(pts, d);
+    }
+    (0..n)
+        .map(|i| {
+            let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+            let (d1, d2) = (b.sub(a).norm(), c.sub(b).norm());
+            match line_intersect(a.add(d1.perp().scale(d)), d1, b.add(d2.perp().scale(d)), d2) {
+                Some(p) if p.dist(b) < d.abs() * 10.0 => p,
+                _ => b.add(d1.perp().scale(d)),
+            }
+        })
+        .collect()
+}
+
+/// Distancia mínima exacta entre dos segmentos 3D.
+pub fn seg_seg_dist3(p1: P3, q1: P3, p2: P3, q2: P3) -> f64 {
+    let dot = |a: P3, b: P3| a.x * b.x + a.y * b.y + a.z * b.z;
+    let (d1, d2, r) = (q1.sub(p1), q2.sub(p2), p1.sub(p2));
+    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+    let (s, t);
+    if a <= 1e-18 && e <= 1e-18 {
+        return p1.dist(p2);
+    }
+    if a <= 1e-18 {
+        s = 0.0;
+        t = (f / e).clamp(0.0, 1.0);
+    } else {
+        let c = dot(d1, r);
+        if e <= 1e-18 {
+            t = 0.0;
+            s = (-c / a).clamp(0.0, 1.0);
+        } else {
+            let b = dot(d1, d2);
+            let den = a * e - b * b;
+            let mut ss = if den > 1e-14 * a * e { ((b * f - c * e) / den).clamp(0.0, 1.0) } else { 0.0 };
+            let mut tt = (b * ss + f) / e;
+            if tt < 0.0 {
+                tt = 0.0;
+                ss = (-c / a).clamp(0.0, 1.0);
+            } else if tt > 1.0 {
+                tt = 1.0;
+                ss = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            s = ss;
+            t = tt;
+        }
+    }
+    let at = |p: P3, d: P3, k: f64| P3::new(p.x + d.x * k, p.y + d.y * k, p.z + d.z * k);
+    at(p1, d1, s).dist(at(p2, d2, t))
 }
 
 #[cfg(test)]

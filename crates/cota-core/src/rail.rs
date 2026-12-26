@@ -77,7 +77,7 @@ pub fn cant_report(a: &Alignment, rows: &[CantRow], v_kmh: f64, gauge_mm: f64) -
 pub fn rail_lines(a: &Alignment, gauge_mm: f64, step: f64) -> [Vec<P2>; 3] {
     let h = gauge_mm / 2000.0;
     let (s0, s1) = (a.start_station, a.end_station());
-    let n = (((s1 - s0) / step.max(0.1)).ceil() as usize).max(1);
+    let n = (((s1 - s0) / step.max(0.1)).ceil() as usize).clamp(1, 200_000);
     let mut out: [Vec<P2>; 3] = Default::default();
     for i in 0..=n {
         let st = s0 + (s1 - s0) * i as f64 / n as f64;

@@ -50,7 +50,7 @@ Cotas (alineada lineal),cad,should,yes,partial,solo cota alineada; falta cota li
 Capas (color encendido apagado actual),cad,must,yes,yes,
 Seleccion mover copiar borrar,cad,must,yes,yes,"mover, copiar, rotar, escalar, simetría, borrar; ventana y captura"
 Deshacer y rehacer,cad,must,yes,yes,
-Referencias a objetos (snap a extremos y nodos) y ortogonal,cad,should,yes,partial,"extremos, puntos medios, centros, nodos y PI; sin intersección ni perpendicular"
+Referencias a objetos (snap a extremos y nodos) y ortogonal,cad,should,yes,yes,"extremo, medio, centro, cuadrante, nodo, intersección, perpendicular y cercano"
 Linea de comandos con comandos tipo AutoCAD,cad,must,yes,yes,
 Paleta de propiedades,cad,must,yes,yes,
 Prospector (arbol de objetos civiles),cad,must,yes,yes,
@@ -59,7 +59,7 @@ Abrir y guardar proyecto propio,cad,must,yes,yes,
 Importar y exportar LandXML (puntos superficie alineamiento perfil red),intercambio,must,yes,yes,
 Presentacion (layout) con cajetin y escala,planos,must,yes,yes,ventana principal + ventanas adicionales a otra escala
 Exportar plano a PDF vectorial,planos,must,yes,yes,
-Planos de planta-perfil automaticos,planos,could,yes,no,pendiente para la versión 2
+Planos de planta-perfil automaticos,planos,could,yes,yes,comando PLANTAPERFIL
 Visor 3D (Model Viewer) orbitable,visualizacion,should,yes,yes,
 Informes de alineamiento perfil volumenes,informes,should,yes,partial,"informes CSV de curvas, abscisas, PVI, volúmenes, redes y cantidades"
 Estilos de objeto configurables,estilos,should,yes,partial,estilos de superficie y capas/colores; no hay biblioteca de estilos con nombre
@@ -69,3 +69,17 @@ Autodesk Assistant (IA),productividad,could,yes,skip,servicio de Autodesk
 Forma Data Management y data shortcuts en la nube,colaboracion,could,yes,skip,servicio en la nube de Autodesk
 Dynamo,automatizacion,could,yes,skip,ecosistema propio de Autodesk
 Puentes rieles nubes de puntos Survey Database,otros,could,yes,skip,fuera del alcance v1
+Espirales (clotoides) y peralte de carriles,vias,should,yes,yes,valores tipicos INVIAS: verificar contra el manual vigente
+Explanaciones con taludes y compensacion,terreno,should,yes,yes,plataforma horizontal
+Lotes: linderos area y division por area,predios,should,yes,yes,
+Cuencas aportantes,hidrologia,should,yes,yes,malla D8 con minima desviacion transversal
+Sombreado elipse spline nube directriz,cad,should,yes,yes,al exportar DXF R12 el sombreado sale como solido o lineas
+Autoguardado y recuperacion,archivos,must,yes,yes,copia cada 2 minutos y .bak al guardar
+Foto satelital y calles de fondo (GEOMAP),mapa,must,yes,yes,Origen Nacional MAGNA y UTM; lee la ubicacion del DWG; necesita internet
+Vista 3D de todo el dibujo,vista,must,yes,yes,alturas mallas solidos bloques imagenes y nubes; tarjeta grafica
+Bloques con atributos y edicion en sitio,cad,must,yes,yes,los dinamicos quedan fijos
+Referencias externas DWG DXF y cota,cad,should,yes,yes,una referencia dentro de otra no se carga
+Imagenes y ortofotos con archivo de mundo,cad,should,yes,yes,PNG JPG TIF BMP; ECW y MrSID no
+Nubes de puntos LAS LAZ XYZ,terreno,should,yes,yes,terreno por clase 2 o filtro morfologico
+Intersecciones y glorietas,vias,should,yes,yes,sin carriles de giro
+Estilos de etiqueta y etiquetas sueltas,anotacion,should,yes,yes,plantillas con campos

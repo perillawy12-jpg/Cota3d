@@ -5,24 +5,41 @@ use crate::points::CogoPoint;
 use serde::{Deserialize, Serialize};
 
 /// Lee un ángulo en grados decimales o en sexagesimal: "123.5", "123-30-00", "123°30'00\"", "123 30 00".
+/// Un guion inicial es signo; minutos y segundos deben ser menores que 60.
 pub fn parse_angle(s: &str) -> Option<f64> {
-    let t: String = s.trim().chars().map(|c| if matches!(c, '°' | '\'' | '"' | '-' | ':' | 'd' | 'm' | 's') { ' ' } else { c }).collect();
-    let parts: Vec<f64> = t.split_whitespace().map(|x| x.replace(',', ".").parse::<f64>()).collect::<Result<_, _>>().ok()?;
-    match parts.len() {
-        1 => Some(parts[0]),
-        2 => Some(parts[0] + parts[1] / 60.0),
-        3 => Some(parts[0] + parts[1] / 60.0 + parts[2] / 3600.0),
-        _ => None,
+    let t = s.trim();
+    let (neg, t) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let t: String = t.chars().map(|c| if matches!(c, '°' | 'º' | '\'' | '"' | '′' | '″' | '’' | '”' | '-' | ':' | 'd' | 'm' | 's' | 'D' | 'M') { ' ' } else { c }).collect();
+    let v: Vec<f64> = t.split_whitespace().map(|x| x.replace(',', ".").parse::<f64>()).collect::<Result<_, _>>().ok()?;
+    if v.iter().any(|x| !x.is_finite() || *x < 0.0) || v[1.min(v.len())..].iter().any(|x| *x >= 60.0) {
+        return None;
     }
+    let a = match v.len() {
+        1 => v[0],
+        2 => v[0] + v[1] / 60.0,
+        3 => v[0] + v[1] / 60.0 + v[2] / 3600.0,
+        _ => return None,
+    };
+    Some(if neg { -a } else { a })
 }
 
 /// Azimut (grados desde el norte, horario) de un rumbo "N45-30-00E", "S 12°10' W", o de un azimut directo.
 pub fn parse_azimuth(s: &str) -> Option<f64> {
-    let t = s.trim().to_uppercase().replace(' ', "");
+    let t = s.trim().to_uppercase();
     let first = t.chars().next()?;
     let last = t.chars().last()?;
-    if (first == 'N' || first == 'S') && (last == 'E' || last == 'W' || last == 'O') {
+    if first == 'N' || first == 'S' {
+        if !matches!(last, 'E' | 'W' | 'O') || t.len() < 3 {
+            return None;
+        }
         let ang = parse_angle(&t[1..t.len() - 1])?;
+        // un rumbo se mide desde el norte o el sur y nunca pasa de 90°
+        if !(0.0..=90.0).contains(&ang) {
+            return None;
+        }
         let az = match (first, last) {
             ('N', 'E') => ang,
             ('S', 'E') => 180.0 - ang,
